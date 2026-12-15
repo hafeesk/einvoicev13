@@ -2,7 +2,10 @@
 # See license.txt
 
 # import frappe
-from frappe.tests import IntegrationTestCase
+try:
+	from frappe.tests import IntegrationTestCase
+except ImportError:  # Frappe v13
+	from unittest import TestCase as IntegrationTestCase
 
 
 # On IntegrationTestCase, the doctype test records and all

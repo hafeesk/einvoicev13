@@ -22,6 +22,8 @@ Everything national (VAT codes, emirates, TIN, units, PINT-AE process IDs)
 comes from self.profile; only Amaudit's JSON keys and endpoints live here.
 """
 
+from __future__ import annotations
+
 import json
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -1264,10 +1266,15 @@ def _local_time(value):
 	if not value:
 		return None
 	try:
-		from frappe.utils import convert_utc_to_system_timezone, format_datetime, get_datetime
+		from frappe.utils import format_datetime, get_datetime
+
+		try:
+			from frappe.utils import convert_utc_to_system_timezone as to_local
+		except ImportError:  # Frappe v13
+			from frappe.utils import convert_utc_to_user_timezone as to_local
 
 		utc = get_datetime(value.replace("Z", "+00:00")).replace(tzinfo=None)
-		return format_datetime(convert_utc_to_system_timezone(utc))
+		return format_datetime(to_local(utc))
 	except Exception:
 		return value
 

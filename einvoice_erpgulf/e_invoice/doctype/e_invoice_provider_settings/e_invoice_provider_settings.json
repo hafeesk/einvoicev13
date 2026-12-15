@@ -245,12 +245,14 @@
   },
   {
    "fieldname": "diagnostics_tab",
-   "fieldtype": "Tab Break",
+   "fieldtype": "Section Break",
    "label": "Diagnostics"
   },
   {
+   "collapsible": 1,
    "fieldname": "section_diagnostics",
-   "fieldtype": "Section Break"
+   "fieldtype": "Section Break",
+   "label": "Diagnostics"
   },
   {
    "fieldname": "last_test_response",
@@ -314,7 +316,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-05 08:45:00.000000",
+ "modified": "2026-12-15 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "E-Invoice",
  "name": "E-Invoice Provider Settings",

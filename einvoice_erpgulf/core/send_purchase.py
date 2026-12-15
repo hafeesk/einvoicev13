@@ -1,4 +1,6 @@
 """this file contains the functions to send the purchase invoice."""
+
+from __future__ import annotations
 import frappe
 import json
 import requests

@@ -1,1 +1,1 @@
-# frappe is installed and managed by bench
+# frappe and erpnext are installed and managed by bench

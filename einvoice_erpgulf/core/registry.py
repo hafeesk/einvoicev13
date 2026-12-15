@@ -20,6 +20,8 @@ Adapters live in countries/<cc>/providers/<asp>/; a country never imports
 another country's adapter.
 """
 
+from __future__ import annotations
+
 import frappe
 from frappe import _
 

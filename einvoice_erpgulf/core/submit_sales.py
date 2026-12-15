@@ -1,4 +1,6 @@
 """Sales Invoice submission to the company's ASP (on_submit hook, buttons, bulk)."""
+
+from __future__ import annotations
 import frappe
 import json
 import time
