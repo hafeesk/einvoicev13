@@ -1,0 +1,18 @@
+include MANIFEST.in
+include requirements.txt
+include *.json
+include *.md
+include *.py
+include *.txt
+recursive-include einvoice_erpgulf *.css
+recursive-include einvoice_erpgulf *.csv
+recursive-include einvoice_erpgulf *.html
+recursive-include einvoice_erpgulf *.ico
+recursive-include einvoice_erpgulf *.js
+recursive-include einvoice_erpgulf *.json
+recursive-include einvoice_erpgulf *.md
+recursive-include einvoice_erpgulf *.png
+recursive-include einvoice_erpgulf *.py
+recursive-include einvoice_erpgulf *.svg
+recursive-include einvoice_erpgulf *.txt
+recursive-exclude einvoice_erpgulf *.pyc
