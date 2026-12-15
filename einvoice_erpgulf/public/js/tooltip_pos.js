@@ -13,7 +13,7 @@ frappe.ui.form.on('Purchase Invoice', {
                 text: "A flag-based code where each position activates a special transaction type. Set a position to '1' to enable it; leave as 'X' if not applicable. Multiple flags can be combined.",
                 url: 'https://docs.claudion.com/Claudion-Docs/Field%20Reference'
             },
-            'custom_payment_means_codes': {
+            'custom_payment_means_code': {
                 text: 'Defines the payment method used for the transaction.',
                 url: 'https://docs.claudion.com/Claudion-Docs/Field%20Reference'
             },

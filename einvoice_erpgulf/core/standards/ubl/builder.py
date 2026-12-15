@@ -522,8 +522,8 @@ def build_ubl(doc, profile, supplier, customer, self_billing=False, note=None):
 
 	# payment means / terms
 	means_code = "30"
-	if doc.get("custom_payment_means_codes"):
-		means_code = profile.split_code(doc.custom_payment_means_codes)[0]
+	if doc.get("custom_payment_means_code"):
+		means_code = profile.split_code(doc.custom_payment_means_code)[0]
 	pm = _add(root, "cac", "PaymentMeans")
 	_add(pm, "cbc", "PaymentMeansCode", means_code)
 	# BR-61: a credit transfer needs the payee's account (IBAN)

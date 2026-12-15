@@ -80,7 +80,7 @@ extend_listview_event("Sales Invoice", "onload", function (listview) {
                     listview.refresh();
 
                     // Uncheck rows
-                    if (listview.check_all) listview.check_all(false);
+                    listview.check_all(false);
                 }
             });
 

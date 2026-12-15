@@ -48,7 +48,7 @@ def _payment_means_option(code):
     defined"). Returns None if the field or a matching option doesn't exist."""
     if not code:
         return None
-    field = frappe.get_meta("Purchase Invoice").get_field("custom_payment_means_codes")
+    field = frappe.get_meta("Purchase Invoice").get_field("custom_payment_means_code")
     if not field:
         return None
 
@@ -63,7 +63,6 @@ def _payment_means_option(code):
 @frappe.whitelist()
 def get_fta_incoming_invoices():
     """Fetch E-Invoice Incoming Invoice with status Not Submitted"""
-    frappe.has_permission("Purchase Invoice", "create", throw=True)
     fta_invoices = frappe.db.get_all(
         'E-Invoice Incoming Invoice',
         filters={'status': 'Not Submitted'},
@@ -78,7 +77,6 @@ def create_purchase_invoice_from_fta(docname: str):
     Read the JSON file from E-Invoice Incoming Invoice doc
     and create a Purchase Invoice from it as Draft
     """
-    frappe.has_permission("Purchase Invoice", "create", throw=True)
     try:
         # 1. Get the E-Invoice Incoming Invoice doc
         uae_doc = frappe.get_doc("E-Invoice Incoming Invoice", docname)
@@ -146,10 +144,48 @@ def create_purchase_invoice_from_fta(docname: str):
         if not supplier:
             frappe.throw(_("Supplier not found: {0} (VAT: {1}). Please create the supplier first.").format(supplier_name, vat_number))
             
+        # Never post the same supplier document twice
+        bill_no = parsed.get("bill_no")
+        if bill_no:
+            existing = frappe.db.get_value(
+                "Purchase Invoice",
+                {"supplier": supplier, "bill_no": bill_no, "docstatus": ["<", 2], "company": company},
+                "name",
+            )
+            if existing:
+                frappe.throw(
+                    _("Supplier invoice {0} from {1} is already in {2}.").format(bill_no, supplier, existing),
+                    title=_("Already Posted"),
+                )
+
+        # Supplier credit note: match the invoice it credits through its
+        # preceding invoice reference, not by its own number
+        return_against = None
+        if parsed.get("is_return"):
+            ref = parsed.get("return_against_bill_no")
+            if not ref:
+                frappe.throw(_("This supplier credit note does not say which invoice it credits."))
+            return_against = frappe.db.get_value(
+                "Purchase Invoice",
+                {"supplier": supplier, "bill_no": ref, "docstatus": 1, "company": company, "is_return": 0},
+                "name",
+            )
+            if not return_against:
+                frappe.throw(
+                    _("Credit note {0} credits supplier invoice {1}, which is not posted yet. "
+                      "Import and submit that invoice first.").format(bill_no, ref),
+                    title=_("Original Invoice Not Found"),
+                )
+
         # 4. Create Purchase Invoice
         pi = frappe.new_doc("Purchase Invoice")
         pi.company = company
         pi.supplier = supplier
+        if bill_no:
+            pi.bill_no = bill_no
+        if return_against:
+            pi.is_return = 1
+            pi.return_against = return_against
         pi.posting_date = parsed.get("posting_date")
         pi.due_date = parsed.get("due_date")
         pi.currency = parsed.get("currency") or "AED"
@@ -208,10 +244,10 @@ def create_purchase_invoice_from_fta(docname: str):
                 "item_code": item_code,
                 "item_name": line.get("name"),
                 "description": line.get("description"),
-                "qty": line.get("qty") or 1,
+                "qty": -abs(line.get("qty") or 1) if return_against else (line.get("qty") or 1),
                 "uom": line.get("uom") or "Nos",
                 "rate": line.get("rate") or 0,
-                "amount": line.get("amount") or 0,
+                "amount": -abs(line.get("amount") or 0) if return_against else (line.get("amount") or 0),
                 "expense_account": expense_account,
             })
 
@@ -238,7 +274,7 @@ def create_purchase_invoice_from_fta(docname: str):
         # needs the full option ("1 - Instrument not defined")
         pm_option = _payment_means_option(parsed.get("payment_means_code"))
         if pm_option:
-            pi.custom_payment_means_codes = pm_option
+            pi.custom_payment_means_code = pm_option
 
         # 9. Insert as Draft only — never 
         if uae_doc.submit_response:

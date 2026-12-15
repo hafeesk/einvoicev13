@@ -44,26 +44,11 @@ UOM_TO_UNECE = uom_to_unece_table("EA")
 
 
 def uom_to_unece(uom, table=None, default="EA"):
-	"""'Nos' -> 'EA'. A UOM that is not in the table -> the UN/ECE Rec 20 code
-	set on the UOM itself (UOM > Common Code), else its upper-cased name.
-	Empty -> default."""
+	"""'Nos' -> 'EA'; unknown UOM -> its upper-cased name, empty -> default."""
 	table = table or UOM_TO_UNECE
 	if not uom:
 		return default
-	uom = uom.strip()
-	code = table.get(uom.lower())
-	if code:
-		return code
-	return uom_common_code(uom) or uom.upper() or default
-
-
-def uom_common_code(uom):
-	"""The UN/ECE Rec 20 code saved on an ERPNext UOM (Common Code), or ''."""
-	import frappe
-
-	if not uom or not frappe.get_meta("UOM").has_field("common_code"):
-		return ""
-	return (frappe.get_cached_value("UOM", uom, "common_code") or "").strip().upper()
+	return table.get(uom.strip().lower(), uom.strip().upper() or default)
 
 
 # ---------------------------------------------------------------- label parsing

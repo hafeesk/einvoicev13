@@ -1,17 +1,14 @@
 """Sales Invoice submission to the company's ASP (on_submit hook, buttons, bulk)."""
-
-from __future__ import annotations
-
 import frappe
 import json
 import time
 from frappe import _
 from einvoice_erpgulf.core.provider_settings import get_active_provider_settings
 from einvoice_erpgulf.core.registry import get_adapter
-from einvoice_erpgulf.core.attach import attach_document_xml as get_document_xml
-from einvoice_erpgulf.core.attach import attach_document_pdf as get_document_pdf
+from einvoice_erpgulf.core.attach import get_document_xml
+from einvoice_erpgulf.core.attach import get_document_pdf
 from einvoice_erpgulf.core.validation import success_log
-from einvoice_erpgulf.core.permissions import load_invoice
+from einvoice_erpgulf.core.response_message import show_submit_message
 
 def send_invoice_to_provider(doc, method=None):
     """ On Sales Invoice Submit and after JSON generation """
@@ -22,22 +19,7 @@ def send_invoice_to_provider(doc, method=None):
 
         status_code, response_data = adapter.submit_invoice("Sales Invoice", doc)
 
-        if isinstance(response_data, (dict, list)):
-            pretty_response = json.dumps(response_data, indent=2)
-        else:
-            pretty_response = str(response_data)
-
-        html = """
-            <p><b>HTTP Status:</b> {status_code}</p>
-            <pre style="white-space:pre-wrap;background:#f6f8fa;padding:12px;
-                border-radius:6px;max-height:400px;overflow:auto;font-size:12px;">{response}</pre>
-            """.format(
-                status_code=status_code,
-                response=frappe.utils.escape_html(pretty_response),
-            )
-
-
-        frappe.msgprint(html, title="E-Invoice Response", wide=True)
+        show_submit_message(adapter, "Sales Invoice", doc, status_code, response_data)
 
         return status_code, response_data
     except Exception as e:
@@ -51,9 +33,14 @@ def send_invoice_to_provider(doc, method=None):
 
 from typing import Optional, Union
 from frappe.model.document import Document
+@frappe.whitelist(allow_guest=False, methods=["POST"])
+def generate_and_send_einvoice(doc: Union[Document, str], method: Optional[str] = None):
+    """ Store Success/Failed in custom_einvoice_status """
+    if isinstance(doc, str):
+        doc = frappe.parse_json(doc)
 
-def generate_and_send_einvoice(doc, method=None):
-    """on_submit hook (hooks.py) and bulk send. Not callable from the browser."""
+    if isinstance(doc, dict):
+        doc = frappe.get_doc(doc)
     if doc.doctype != "Sales Invoice":
         return
     if not frappe.db.get_value("Company", doc.company, "custom_einvoice_enabled"):
@@ -130,15 +117,7 @@ def generate_and_send_einvoice(doc, method=None):
         frappe.msgprint(
             _("E-Invoice processing failed: {0}").format(str(e))
         )
-@frappe.whitelist(methods=["POST"])
-def send_einvoice(invoice_name: str):
-    """Send Invoice button. The user must be allowed to submit this invoice."""
-    from einvoice_erpgulf.core.permissions import load_invoice
 
-    doc = load_invoice("Sales Invoice", invoice_name, "submit")
-    if doc.docstatus != 1:
-        frappe.throw(_("Submit the invoice first."))
-    generate_and_send_einvoice(doc)
 
 @frappe.whitelist()
 def bulk_send_invoices(invoices: list | str):
@@ -153,7 +132,7 @@ def bulk_send_invoices(invoices: list | str):
     for invoice in invoices:
         try:
             # Load documents
-            doc = load_invoice("Sales Invoice", invoice, "submit")
+            doc = frappe.get_doc("Sales Invoice", invoice)
             company_doc = frappe.get_doc("Company", doc.company)
 
             status = doc.custom_einvoice_status

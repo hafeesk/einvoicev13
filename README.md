@@ -1,14 +1,3 @@
-> **Frappe / ERPNext v13 port** of [ERPGulf/einvoice_erpgulf](https://github.com/ERPGulf/einvoice_erpgulf).
-> Needs the latest `version-13` of Frappe and ERPNext and Python 3.8+.
-> Changes from upstream: classic `setup.py` packaging, no `patches.txt` sections, Tab Breaks shown as
-> Section Breaks, the E-Invoice workspace in v13 card format (number cards are installed but not on the
-> workspace), Python 3.8-safe type hints, and v13 fallbacks in the tests and list-view scripts.
->
-> ```bash
-> bench get-app https://github.com/hafeesk/einvoicev13.git
-> bench --site <site> install-app einvoice_erpgulf
-> ```
-
 # E-Invoicing for ERPNext (einvoice_erpgulf)
 
 A Frappe / ERPNext open source app for every country where e-invoices go out through a **provider the taxpayer chooses** — a Peppol access point, an accredited service provider, a certified platform. It submits Sales and Purchase Invoices through that provider, tracks their status with the tax authority, stores the returned XML and PDF against the invoice, receives webhooks, and imports incoming supplier invoices.
@@ -162,7 +151,7 @@ einvoice_erpgulf/einvoice_erpgulf/
 │   ├── submit_sales.py  send_purchase.py  status_sync.py  attach.py  webhook.py
 │   ├── incoming.py  verify_token.py  validation.py  provider_settings.py  return_validation.py
 ├── countries/
-│   ├── ae/  profile.py  fixtures/  providers/flick  marmin  suntech  acube  (fynamics)
+│   ├── ae/  profile.py  fixtures/  providers/flick  marmin  suntech  acube  amaudit  (fynamics)
 │   ├── om/  profile.py  fixtures/  providers/
 │   └── be/  profile.py  fixtures/  providers/acube
 ├── e_invoice/                     # the Frappe module: doctypes, dashboard page, reports, workspace

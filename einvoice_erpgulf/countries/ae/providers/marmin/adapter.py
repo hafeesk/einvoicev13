@@ -19,7 +19,7 @@ from einvoice_erpgulf.countries.ae.profile import (
     emirate_code as _marmin_uae_emirate_code,
     vat_category_code as _marmin_vat_category_code,
 )
-from frappe.rate_limiter import rate_limit
+
 
 def _marmin_sales_invoice_type_code(doc):
     """Sales Invoice invoice_type_code, same rule json_einvoice.py's own
@@ -159,7 +159,7 @@ class MarminAdapter(BaseAdapter):
             "X-MARMIN-VERSION": MARMIN_API_VERSION,
         }
 
-        response = requests.get(url, params={"client_id": client_id}, headers=headers, timeout=60)
+        response = requests.get(url, params={"client_id": client_id}, headers=headers)
 
         if not response.ok:
             frappe.throw(
@@ -237,7 +237,7 @@ class MarminAdapter(BaseAdapter):
         url = f"{base_url}/api/business-profiles/{business_profile_id}"
         headers = self.get_auth_headers()
 
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
         if response.status_code == 200:
             return {"status": "success", "response": response.json()}
 
@@ -270,7 +270,7 @@ class MarminAdapter(BaseAdapter):
         url = f"{base_url}/api/{resource}/{document_id}/peppol-status-logs"
         headers = self.get_auth_headers()
 
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
         try:
             body = response.json()
         except Exception:
@@ -331,7 +331,7 @@ class MarminAdapter(BaseAdapter):
         url = f"{base_url}/api/{resource}/{document_id}/xml"
         headers = self.get_auth_headers()
 
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
         if response.status_code == 200:
             return response.text
 
@@ -352,7 +352,7 @@ class MarminAdapter(BaseAdapter):
         url = f"{base_url}/api/{resource}/{document_id}/download-pdf"
         headers = self.get_auth_headers()
 
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
         if response.status_code == 200:
             return response.content
 
@@ -799,11 +799,11 @@ class MarminAdapter(BaseAdapter):
     def _build_purchase_payment_means(self, doc):
         """Purchase Invoice has no Payments child table the way Sales
         Invoice does (that's a POS-only table) - purchase_json.py's own
-        PEPPOL builder reads a single flat custom_payment_means_codes field
+        PEPPOL builder reads a single flat custom_payment_means_code field
         straight off the Purchase Invoice doc instead, so this mirrors that
         same source rather than trying to reuse _build_payment_means's
         Payments-table walk, which doesn't apply here."""
-        raw_value = (doc.get("custom_payment_means_codes") or "").strip()
+        raw_value = (doc.get("custom_payment_means_code") or "").strip()
         payment_code, _sep, _name = raw_value.partition(" - ")
         payment_code = payment_code.strip() or MARMIN_DEFAULT_PAYMENT_MEANS_CODE
 
@@ -1180,7 +1180,6 @@ def _verify_marmin_webhook_signature(raw_body, received_signature, webhook_secre
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
-@rate_limit(limit=300, seconds=60)
 def marmin_webhook_listener():
     """Listener for Marmin's webhook events - the URL
     get_webhook_listener_url() above hands you to paste into the Marmin
@@ -1250,7 +1249,7 @@ def marmin_webhook_listener():
     try:
         base_url = adapter.get_base_url()
         url = f"{base_url}/api/{resource_path}/{resource_id}/peppol-status-logs"
-        response = requests.get(url, headers=adapter.get_auth_headers(), timeout=60)
+        response = requests.get(url, headers=adapter.get_auth_headers())
         try:
             status_log_body = response.json()
         except Exception:

@@ -1,5 +1,5 @@
 app_name = "einvoice_erpgulf"
-app_title = "E-Invoicing for ERPNext - Multi-Country"
+app_title = "einvoice_erpgulf"
 app_publisher = "ERPGulf.com"
 app_description = "E-Invoice app for ERPNext that can be adopted for any country from ERPGulf.com"
 app_email = "support@erpgulf.com"
@@ -8,18 +8,6 @@ required_apps = ["erpnext"]
 
 
 app_include_js = "/assets/einvoice_erpgulf/js/erpgulf_credits.js"
-
-# Tile on the /desk apps screen (Desktop Settings in "Apps" mode). Sites using the
-# Desktop Icon grid get their icon from desktop_icon/ instead.
-add_to_apps_screen = [
-    {
-        "name": app_name,
-        "logo": "/assets/einvoice_erpgulf/images/ERPGulf.png",
-        "title": "E-Invoice",
-        "route": "/desk/e-invoice",
-        "has_permission": "einvoice_erpgulf.permissions.check_app_permission",
-    }
-]
 
 # =====================================================================
 # COUNTRIES
@@ -77,7 +65,8 @@ einvoice_providers = {
         "Suntech Business Solutions DMCC": "einvoice_erpgulf.countries.ae.providers.suntech.adapter.SuntechAdapter",
         # "Fynamics Techno Solutions FZCO": "einvoice_erpgulf.countries.ae.providers.fynamics.adapter.FynamicsAdapter",
         "A-Cube": "einvoice_erpgulf.countries.ae.providers.acube.adapter.ACubeAdapter",
-        "KGRN Chartered Accountants": "einvoice_erpgulf.countries.ae.providers.kgrn.adapter.KgrnAdapter",
+        "Amaudit": "einvoice_erpgulf.countries.ae.providers.amaudit.adapter.AmauditAdapter",
+        "TronStride FZC": "einvoice_erpgulf.countries.ae.providers.tronstride.adapter.TronstrideAdapter",
     },
     "OM": {
         # Oman-accredited providers, each in its own Oman folder:
@@ -87,7 +76,7 @@ einvoice_providers = {
         # Peppol access points for Belgium:
         # "Access Point Name": "einvoice_erpgulf.countries.be.providers.<name>.adapter.<Name>Adapter",
         "A-Cube": "einvoice_erpgulf.countries.be.providers.acube.adapter.ACubeAdapter",
-    
+
     },
 }
 
@@ -110,7 +99,7 @@ doctype_js = {
         "public/js/sales_invoice.js",
         "public/js/tooltip.js",
         "public/js/badge_sales.js",
-        
+
     ],
     "Purchase Invoice": [
         "public/js/einvoice_common.js",
@@ -135,15 +124,15 @@ doc_events = {
         "validate": "einvoice_erpgulf.core.validation.validate_company_provider",
     },
     "Sales Invoice": {
-        "on_submit": "einvoice_erpgulf.core.submit_sales.generate_and_send_einvoice",
+        # "on_submit": "einvoice_erpgulf.core.submit_sales.generate_and_send_einvoice",
         "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
         "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
     },
-    "Purchase Invoice": {
-        "on_submit": "einvoice_erpgulf.core.send_purchase.generate_and_send_einvoice",
-        "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
-        "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
-    },
+    # "Purchase Invoice": {
+    #     "on_submit": "einvoice_erpgulf.core.send_purchase.generate_and_send_einvoice",
+    #     "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
+    #     "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
+    # },
 }
 
 
@@ -168,10 +157,12 @@ scheduler_events = {
         "*/5 * * * *": [
             "einvoice_erpgulf.core.status_sync.sync_pending_invoices",
         ],
-        "17 * * * *": [
-            "einvoice_erpgulf.countries.ae.providers.kgrn.adapter.pull_incoming_scheduled",
-        ],
-    }
+    },
+    # Amaudit: received documents, needs-attention sweep and alerts
+    "hourly": [
+        "einvoice_erpgulf.countries.ae.providers.amaudit.adapter.scheduled_pull_incoming",
+        "einvoice_erpgulf.countries.ae.providers.amaudit.adapter.scheduled_attention_and_alerts",
+    ],
 }
 
 import einvoice_erpgulf.core.return_validation  # noqa: E402,F401

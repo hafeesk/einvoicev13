@@ -7,8 +7,8 @@ import frappe
 import requests
 from frappe import _
 from frappe.utils import now_datetime, strip_html
-from frappe.rate_limiter import rate_limit
 from einvoice_erpgulf.core.base import BaseAdapter
+from einvoice_erpgulf.core.item_codes import hs_code_for
 # Shared PINT-AE helpers and code tables live in providers/pint.py. The
 # underscore aliases keep this file's call sites unchanged.
 from einvoice_erpgulf.countries.ae.profile import (
@@ -487,9 +487,10 @@ class SuntechAdapter(BaseAdapter):
             item_type = (item.get("custom_item_type_codes") or "").split(" - ")[0].strip().upper()
             if item_type in ("G", "S", "B"):
                 line["item_type"] = item_type
-            if item.get("custom_hs_code_"):
+            hs_code = hs_code_for(item)  # row, else Item master
+            if hs_code:
                 line["classifications"] = [
-                    {"classification_identifier": item.custom_hs_code_, "classification_identifier_scheme": "HS"}
+                    {"classification_identifier": hs_code, "classification_identifier_scheme": "HS"}
                 ]
             if item.get("custom_sac_code"):
                 line["service_accounting_codes"] = [{"code": item.custom_sac_code, "scheme_identifier": "SAC"}]
@@ -581,7 +582,7 @@ class SuntechAdapter(BaseAdapter):
     def _payment_instructions(self, doctype, doc):
         """Purchase Invoice: its own Payment Means Codes field. Sales Invoice:
         the Payment Means Code on the first Mode of Payment used."""
-        raw = doc.get("custom_payment_means_codes")
+        raw = doc.get("custom_payment_means_code")
         if not raw and doctype == "Sales Invoice":
             for row in doc.get("payments") or []:
                 if row.mode_of_payment:
@@ -748,7 +749,7 @@ def _attach_documents_if_ready(doctype, invoice_name, body):
     if not isinstance(body, dict) or not invoice_name:
         return
 
-    from einvoice_erpgulf.core.attach import attach_document_pdf as get_document_pdf, attach_document_xml as get_document_xml
+    from einvoice_erpgulf.core.attach import get_document_pdf, get_document_xml
 
     current = frappe.db.get_value(
         doctype, invoice_name, ["custom_document_xml", "custom_document_pdf"], as_dict=True
@@ -793,7 +794,6 @@ def _verify_suntech_jwt(token):
 
 
 @frappe.whitelist(allow_guest=True,methods=["POST"])  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
-@rate_limit(limit=300, seconds=60)
 def suntech_webhook_listener():
     """Suntech webhook: {event, invoice_id, ...}. The payload is only a
     pointer (§12.2) - fetch the invoice for the real state."""
@@ -812,7 +812,7 @@ def suntech_webhook_listener():
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
     settings = _verify_suntech_jwt(token) if token else None
     if not settings:
-        frappe.log_error("Suntech webhook rejected - JWT not verified", "Suntech Webhook Auth Failed")
+        frappe.log_error(f"Suntech webhook rejected - JWT not verified. Body: {raw_body}", "Suntech Webhook Auth Failed")
         frappe.local.response["http_status_code"] = 401
         return {"received": False, "error": "signature verification failed"}
 

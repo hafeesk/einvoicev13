@@ -2,7 +2,7 @@
 
 This guide is for the accountant or administrator who sets up and uses e-invoicing inside ERPNext. It is written for a company in the **United Arab Emirates**; on a Company in another country the screens are the same and only the labels differ (the provider field is called *Peppol Access Point* in Belgium, the region field is *Governorate* in Oman, the ribbon names that country's tax authority). It assumes a working ERPNext site with the `einvoice_erpgulf` app installed (see the [README](../README.md) for installation) and an account with your chosen Accredited Service Provider (ASP).
 
-Terms used throughout: **ASP** is the provider that carries your invoice to the FTA (Flick, Marmin or Suntech today). **TRN** is your 15-digit VAT registration number. **Peppol ID / Participant ID** is your identity on the Peppol network, derived from the TRN (scheme `0235`). **Reporting Status** is what the FTA said about the invoice; **E-Invoice Status** is whether the ASP accepted the submission.
+Terms used throughout: **ASP** is the provider that carries your invoice to the FTA (Flick, Marmin, Suntech or Amaudit today). **TRN** is your 15-digit VAT registration number. **Peppol ID / Participant ID** is your identity on the Peppol network, derived from the TRN (scheme `0235`). **Reporting Status** is what the FTA said about the invoice; **E-Invoice Status** is whether the ASP accepted the submission.
 
 ---
 
@@ -32,7 +32,7 @@ Open **Company** → your company → tab *UAE E-invoicing* (or scroll to the cu
 | Client ID / Client Secret | From the ASP's portal. Copy without trailing spaces; a trailing space produces a 401 with an empty body. |
 | Participant ID | Your Peppol ID as registered with the ASP (`0235:` + 10-digit TIN, or the TIN alone). |
 | Base URL | The ASP's sandbox or production API root. *Base URL Override* is only for support cases. |
-| Webhook Secret | Marmin and Suntech: the secret used to verify incoming webhooks. |
+| Webhook Secret | Marmin, Suntech and Amaudit: the secret used to verify incoming webhooks. |
 
 Save, then use the **E-Invoicing** button group:
 
@@ -41,7 +41,7 @@ Save, then use the **E-Invoicing** button group:
 - **Get Access Token** — forces a fresh OAuth token; rarely needed.
 - **Subscribe Webhook** (Flick) — registers the site's listener URL with the ASP so status updates arrive automatically. *Webhook UUID* is filled on success.
 - **Get Subscription** / **Webhook Logs** (Flick) — show the current subscription and recent deliveries as reported by the ASP.
-- Marmin and Suntech have no webhook API. Copy the *Webhook URL* that the settings row fills in after saving into the ASP's portal (Marmin: Developer Dashboard → Webhooks; Suntech: Settings → Webhooks, header name `X-TCA-Token`, no scheme) and paste the signing secret the portal shows into *Webhook Secret*. Pressing the webhook buttons for these ASPs shows a "not supported" message.
+- Marmin, Suntech and Amaudit have no webhook API. Copy the *Webhook URL* that the settings row fills in after saving into the ASP's portal (Marmin: Developer Dashboard → Webhooks; Suntech and Amaudit: Settings → Webhooks, HS256 JWT, header name `X-TCA-Token`, no scheme) and paste the signing secret the portal shows into *Webhook Secret*. Pressing the webhook buttons for these ASPs shows a "not supported" message.
 
 The site must be reachable from the internet on HTTPS for webhooks. If it isn't, statuses still update, but only through the 5-minute scheduler.
 
@@ -100,7 +100,7 @@ Hover the small info icon next to each field for a one-line explanation; clickin
    - **Document ID**: the ASP's reference; needed for every later status check.
    - **Submit Response** / **Document Status Response**: raw replies, for support.
    - A status badge image: *Pending*, *Reported*, *Not Reported* or *Failed*.
-4. The XML and PDF returned by the FTA are attached to the invoice, immediately for Flick and Marmin, and within five minutes for Suntech (whose documents are generated after reporting).
+4. The XML and PDF returned by the FTA are attached to the invoice, immediately for Flick and Marmin, and within five minutes for Suntech and Amaudit (whose documents are generated after reporting).
 5. A row is written to **E-Invoice Success Log** for every accepted submission.
 
 ### 2.3 Buttons on a submitted invoice
@@ -135,7 +135,7 @@ Purchase Invoices are **self-billed** documents: your company is the buyer, the 
 
 - *Payment Means Codes* is on the invoice itself (header level).
 - A purchase return (debit note) is sent as a self-billed credit note (type 396).
-- Every Purchase Invoice for an enabled company is sent on submit. With Flick, *Submit To FTA* must be ticked on the invoice or the submission is refused with "Submit to FTA not Enabled"; Marmin and Suntech ignore the checkbox.
+- Every Purchase Invoice for an enabled company is sent on submit. With Flick, *Submit To FTA* must be ticked on the invoice or the submission is refused with "Submit to FTA not Enabled"; Marmin, Suntech and Amaudit ignore the checkbox.
 
 ### 3.1 Importing invoices your suppliers sent you
 
@@ -175,7 +175,7 @@ For support, send the invoice name, its *Submit Response* or *Document Status Re
 | Message | Cause | Fix |
 | --- | --- | --- |
 | Select an E-Invoice Provider on {company} before submitting e-invoices | Company has e-invoicing enabled but no provider | Company → Accredited Service Providers |
-| No adapter is registered for provider '…' | A provider name without an integration was chosen | Choose Flick, Marmin or Suntech, or ask ERPGulf about the provider you need |
+| No adapter is registered for provider '…' | A provider name without an integration was chosen | Choose Flick, Marmin, Suntech or Amaudit, or ask ERPGulf about the provider you need |
 | No enabled E-Invoice Provider Settings found for {provider} under {company} | No settings row, or it is not Enabled, or Provider differs from Company | Create / enable the row; provider names must match exactly |
 | 401 with an empty body on Verify Token | Credentials wrong or with trailing spaces | Re-paste Client ID and secret |
 | Address {0} has no recognised Country / needs a recognised UAE emirate | Party or company address incomplete | Fill Country and Emirate on the Address |
@@ -186,3 +186,10 @@ For support, send the invoice name, its *Submit Response* or *Document Status Re
 | Failed to fetch document XML/PDF: XML not generated for document … | Documents are produced after reporting; not ready yet | Wait for the scheduler or try again later |
 
 If a status seems stuck at *pending* for more than an hour: open the invoice and press *Get Document Status*. If the dialog shows an error, check Error Log and the ASP portal, and confirm that the webhook URL is reachable from the internet (test from a phone on mobile data, not from the office network).
+
+### Amaudit specifics
+
+- **Settings row:** *Base URL* is the Amaudit environment (sandbox or production, with or without `/api/v1`); *Client ID* / *Client Secret* come from the Amaudit portal (Settings → API clients); *Participant ID* is your organisation's 10-digit TIN as registered with Amaudit.
+- **Required master data:** the Company's *Legal Registration Identifier Type*, *Trade License Number* and, for a trade licence, *Legal Registration Authority*; a *Payment Means Code* on the invoice or its Mode of Payment for every tax invoice; a *Credit Note Reason Code* on every return.
+- **Correcting a rejected invoice:** fix the data and send the same invoice again. Amaudit keeps the invoice and replaces its content (resubmission); it is not sent as a new invoice. Only rejected or failed invoices can be resent; a completed one needs a Credit Note.
+- **Incoming invoices:** arrive by webhook. Supplier invoices that a missed webhook didn't deliver can be pulled with `einvoice_erpgulf.countries.ae.providers.amaudit.adapter.pull_incoming_invoices` (System Manager or Accounts Manager). In the Amaudit portal, enable receiving invoices and credit notes; both are off by default.

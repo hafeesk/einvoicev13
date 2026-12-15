@@ -7,7 +7,7 @@ from frappe import _
 from frappe.utils import now_datetime
 from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_erpgulf.countries.ae.providers.flick import purchase_json, sales_json
-from frappe.rate_limiter import rate_limit
+
 
 def to_flick_sandbox_schema(doc_json):
     """Convert the new (pre-prod/production) JSON back to the old sandbox shape."""
@@ -136,34 +136,8 @@ class FlickAdapter(BaseAdapter):
             "client_id": client_id,
             "client_secret": client_secret,
         }
-        try:
-            response = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=60)
-        except requests.exceptions.RequestException as e:
-            frappe.throw(
-                _("Could not reach Flick at {0}: {1}").format(url, frappe.utils.escape_html(str(e))),
-                title=_("Flick Connection Error"),
-            )
-
-        if not response.ok:
-            try:
-                detail = response.json().get("message") or response.text
-            except ValueError:
-                detail = response.text
-            if response.status_code in (400, 401, 403):
-                frappe.throw(
-                    _("Flick rejected the Client ID / Client Secret on {0} ({1}). "
-                      "Check the credentials for the {2} environment.<br><br>{3}").format(
-                        settings.name, response.status_code,
-                        settings.get("custom_environment") or "", frappe.utils.escape_html(detail or "")
-                    ),
-                    title=_("Flick Authentication Failed"),
-                )
-            frappe.throw(
-                _("Flick token request failed ({0}): {1}").format(
-                    response.status_code, frappe.utils.escape_html(detail or "")
-                ),
-                title=_("Flick Token Error"),
-            )
+        response = requests.post(url, headers={"Content-Type": "application/json"}, json=payload)
+        response.raise_for_status()
 
         response_json = response.json()
         access_token = response_json.get("access_token")
@@ -172,43 +146,14 @@ class FlickAdapter(BaseAdapter):
             frappe.throw(_("Access token not found in response"))
         expires_in = response_json.get("expires_in")
         if isinstance(expires_in, (int, float)) and expires_in > 0:
-            self.set_cached_token(access_token, expires_in_sec=max(int(expires_in) - 30, 60))
+            self.set_cached_token(access_token, expires_in_sec=int(expires_in))
         else:
             self.set_cached_token(access_token)
 
         return access_token
 
     # ---- verify / participant ----
-    # def verify_auth(self):
-    #     settings = self.settings
-    #     base_url = self.get_base_url()
-
-    #     if not base_url:
-    #         frappe.throw(_("Please enter Base URL on E-Invoice Provider Settings."))
-
-    #     try:
-    #         headers = self.get_auth_headers()
-    #         response = requests.get(f"{base_url}/v1/auth/verify", headers=headers, timeout=60)
-
-    #         try:
-    #             response_text = json.dumps(response.json())
-    #         except Exception:
-    #             response_text = response.text
-
-    #         settings.db_set("last_test_status", "Passed" if response.ok else "Failed")
-    #         settings.db_set("last_test_on", now_datetime())
-
-    #         return {"status": "success" if response.ok else "error", "response": response_text}
-
-    #     except Exception as e:
-    #         frappe.log_error(frappe.get_traceback(), "Flick Verify Error")
-    #         settings.db_set("last_test_status", "Failed")
-    #         settings.db_set("last_test_on", now_datetime())
-    #         return {"status": "error", "message": str(e)}
     def verify_auth(self):
-        """OAuth2: fetch a fresh token from /v1/oauth/token - if Flick issues one,
-        the Client ID / Secret are valid. API key: check the key against the
-        participant endpoint (an API key has no token to verify)."""
         settings = self.settings
         base_url = self.get_base_url()
 
@@ -216,40 +161,25 @@ class FlickAdapter(BaseAdapter):
             frappe.throw(_("Please enter Base URL on E-Invoice Provider Settings."))
 
         try:
-            if settings.auth_type == "oauth2":
-                frappe.cache().delete_value(self._cache_key())
-                self._fetch_token()
-                expiry = self.get_token_expiry()
-                ok = True
-                response_text = json.dumps({
-                    "message": "Token issued by Flick",
-                    "token_expires_at": str(expiry) if expiry else None,
-                })
-            else:
-                if not settings.participant_id:
-                    frappe.throw(_("Please enter Participant ID on E-Invoice Provider Settings."))
-                url = f"{base_url}/v1/participants/{settings.participant_id}"
-                response = requests.get(url, headers=self.get_auth_headers(), timeout=60)
-                ok = response.ok
-                try:
-                    response_text = json.dumps(response.json())
-                except Exception:
-                    response_text = response.text
+            headers = self.get_auth_headers()
+            response = requests.get(f"{base_url}/v1/auth/verify", headers=headers)
 
-            settings.db_set("last_test_status", "Passed" if ok else "Failed")
-            settings.db_set("last_test_on", now_datetime())
-            return {"status": "success" if ok else "error", "response": response_text}
+            try:
+                response_text = json.dumps(response.json())
+            except Exception:
+                response_text = response.text
 
-        except requests.exceptions.HTTPError as e:
-            settings.db_set("last_test_status", "Failed")
+            settings.db_set("last_test_status", "Passed" if response.ok else "Failed")
             settings.db_set("last_test_on", now_datetime())
-            return {"status": "error", "response": getattr(e.response, "text", str(e))}
+
+            return {"status": "success" if response.ok else "error", "response": response_text}
 
         except Exception as e:
             frappe.log_error(frappe.get_traceback(), "Flick Verify Error")
             settings.db_set("last_test_status", "Failed")
             settings.db_set("last_test_on", now_datetime())
             return {"status": "error", "message": str(e)}
+
     def get_participant_details(self):
         settings = self.settings
         base_url = self.get_base_url()
@@ -285,7 +215,7 @@ class FlickAdapter(BaseAdapter):
         url = f"{base_url}/v1/peppol/lookup/{peppol_id}"
         headers = self.get_auth_headers()
 
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
         if response.status_code == 200:
             return response.json()
 
@@ -318,7 +248,7 @@ class FlickAdapter(BaseAdapter):
         }
 
         try:
-            response = requests.put(url, headers=headers, json=payload, timeout=60)
+            response = requests.put(url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
 
@@ -353,6 +283,9 @@ class FlickAdapter(BaseAdapter):
 
         base_url = self.get_base_url()
         headers = self.get_auth_headers({"Content-Type": "application/json"})
+
+       
+
         # if doctype == "Purchase Invoice":
         #     url = self._participant_url("/simulate/incoming")
         # else:
@@ -360,42 +293,25 @@ class FlickAdapter(BaseAdapter):
 
         env = (settings.get("custom_environment") or "").strip().lower()
 
-        # if doctype == "Purchase Invoice":
-        #     if env == "sandbox":
-        #         url = self._participant_url("/simulate/incoming")
-        #     else:
-        #         # pre-prod / production: self-billed invoice (389) via the normal documents endpoint
-        #         url = self._participant_url("/documents")
-        #         flags = json_data.pop("metadata", None) or json_data.get("flags") or {}
-        #         flags["is_selfbilled"] = True
-        #         json_data["flags"] = flags
-        #         if json_data.get("document_type") not in ("389", "261"):
-        #             json_data["document_type"] = "261" if doc.get("is_return") else "389"
-        # else:
-        #     url = self._participant_url("/documents")
-
-        # env = (settings.get("custom_environment") or "").strip().lower()
-        # if env == "sandbox" and doctype != "Purchase Invoice":
-        #     json_data = to_flick_sandbox_schema(json_data)
-        # payload = {"document": json_data}
-        selfbilled = False
         if doctype == "Purchase Invoice":
             if env == "sandbox":
                 url = self._participant_url("/simulate/incoming")
             else:
-                # pre-prod / production: self-billed invoice, sent as in Flick's reference:
-                # document_type 389 / 261 marks it self-billed, no is_selfbilled flag,
-                # metadata kept, JSON at the top level (no "document" wrapper)
+                # pre-prod / production: self-billed invoice (389) via the normal documents endpoint
                 url = self._participant_url("/documents")
-                selfbilled = True
+                flags = json_data.pop("metadata", None) or json_data.get("flags") or {}
+                flags["is_selfbilled"] = True
+                json_data["flags"] = flags
                 if json_data.get("document_type") not in ("389", "261"):
                     json_data["document_type"] = "261" if doc.get("is_return") else "389"
         else:
             url = self._participant_url("/documents")
 
+        env = (settings.get("custom_environment") or "").strip().lower()
         if env == "sandbox" and doctype != "Purchase Invoice":
             json_data = to_flick_sandbox_schema(json_data)
-        payload = json_data if selfbilled else {"document": json_data}
+        payload = {"document": json_data}
+
         response = requests.post(url, headers=headers, json=payload, timeout=120)
 
         try:
@@ -448,7 +364,7 @@ class FlickAdapter(BaseAdapter):
         # Primary call - the same "documents/{id}" path this adapter has
         # always used.
         url = self._participant_url(f"/documents/{document_id}")
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
 
         if response.status_code != 200:
             return {"http_status": response.status_code, "response": response.text}
@@ -464,7 +380,8 @@ class FlickAdapter(BaseAdapter):
             alt_response = requests.get(
                 alt_url,
                 headers=headers,
-                params={"document_identifier": document_identifier}, timeout=60)
+                params={"document_identifier": document_identifier},
+            )
             if alt_response.status_code == 200:
                 try:
                     alt_data = alt_response.json()
@@ -491,7 +408,7 @@ class FlickAdapter(BaseAdapter):
 
         url = self._participant_url(f"/documents/{document_id}/xml")
         headers = self.get_auth_headers()
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
 
         if response.status_code == 200:
             return response.text
@@ -513,7 +430,7 @@ class FlickAdapter(BaseAdapter):
 
         url = self._participant_url(f"/documents/{document_id}/pdf")
         headers = self.get_auth_headers()
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
 
         if response.status_code == 200:
             return response.content
@@ -556,7 +473,7 @@ class FlickAdapter(BaseAdapter):
             "participant_ids": [participant_id],
         }
 
-        response = requests.post(url, headers=headers, json=payload, timeout=60)
+        response = requests.post(url, headers=headers, json=payload)
 
         try:
             response_data = response.json()
@@ -582,7 +499,7 @@ class FlickAdapter(BaseAdapter):
 
         url = f"{base_url}/v1/webhooks/subscriptions/{uuid}"
         headers = self.get_auth_headers()
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
 
         try:
             return response.json()
@@ -597,7 +514,7 @@ class FlickAdapter(BaseAdapter):
             frappe.throw(_("Webhook UUID not found."))
 
         url = f"{self.get_base_url()}/v1/webhooks/subscriptions/{uuid}"
-        response = requests.delete(url, headers=self.get_auth_headers(), timeout=60)
+        response = requests.delete(url, headers=self.get_auth_headers())
 
         try:
             data = response.json()
@@ -618,7 +535,7 @@ class FlickAdapter(BaseAdapter):
 
         url = f"{base_url}/v1/webhooks/subscriptions/{uuid}/deliveries"
         headers = self.get_auth_headers()
-        response = requests.get(url, headers=headers, timeout=60)
+        response = requests.get(url, headers=headers)
 
         try:
             return response.json()
@@ -727,47 +644,85 @@ class FlickAdapter(BaseAdapter):
             "lines": lines,
         }
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
-@rate_limit(limit=300, seconds=60)
 def flick_webhook_listener():
-    """Flick webhook. The body is only a pointer: the real status is
-    fetched from Flick, never taken from the request."""
-    raw_data = frappe.request.get_data(as_text=True)
+    """Listener for Flick API webhooks. Logs incoming data and updates invoice status."""
     try:
+
+        raw_data = frappe.request.get_data(as_text=True)
         data = json.loads(raw_data)
-    except ValueError:
-        frappe.local.response.http_status_code = 400
-        return {"acknowledged": False, "processed": False}
 
-    doc_data = data.get("data") or {}
-    document_id = doc_data.get("document_id")
+        # Extract top-level fields
+        event_type = data.get("event")
+        participant_id = data.get("participant_id")
 
-    try:
-        frappe.get_doc({
+        # Extract nested data
+        doc_data = data.get("data", {})
+
+        document_id = doc_data.get("document_id")
+        status = doc_data.get("status")
+        exchange_status = doc_data.get("exchange_status")
+        reporting_status = doc_data.get("reporting_status")
+        invoice_number = doc_data.get("document_identifier")
+
+        # Create Webhook Log Doc
+        doc = frappe.get_doc({
             "doctype": "E-Invoice Webhook Log",
             "webhook_response": raw_data,
             "document_id": document_id,
-            "participant_id": data.get("participant_id"),
-            "event_type": data.get("event"),
-            "reporting_status": doc_data.get("reporting_status"),
-            "exchange_status": doc_data.get("exchange_status"),
-            "invoice_number": doc_data.get("document_identifier"),
-            "status": doc_data.get("status"),
-        }).insert(ignore_permissions=True)
+            "participant_id": participant_id,
+            "event_type": event_type,
+            "reporting_status": reporting_status,
+            "exchange_status": exchange_status,
+            "invoice_number": invoice_number,
+            "status": status
+        })
 
-        if document_id:
-            for doctype in ("Sales Invoice", "Purchase Invoice"):
-                name = frappe.db.get_value(doctype, {"custom_document_id": document_id}, "name")
-                if name:
-                    frappe.enqueue(
-                        "einvoice_erpgulf.core.status_sync.refresh_invoice_status",
-                        doctype=doctype,
-                        invoice_name=name,
-                        enqueue_after_commit=True,
-                    )
-                    break
+        doc.insert(ignore_permissions=True)
+        if document_id and reporting_status:
 
-        return {"acknowledged": True, "processed": True}
+            # Sales Invoice
+            sales_invoice = frappe.db.get_value(
+                "Sales Invoice",
+                {"custom_document_id": document_id},
+                "name"
+            )
+
+            if sales_invoice:
+                frappe.db.set_value(
+                    "Sales Invoice",
+                    sales_invoice,
+                    "custom_reporting_status",
+                    reporting_status
+                )
+
+            # Purchase Invoice
+            purchase_invoice = frappe.db.get_value(
+                "Purchase Invoice",
+                {"custom_document_id": document_id},
+                "name"
+            )
+
+            if purchase_invoice:
+                frappe.db.set_value(
+                    "Purchase Invoice",
+                    purchase_invoice,
+                    "custom_reporting_status",
+                    reporting_status
+                )
+
+        frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+        return {
+            "acknowledged": True,
+            "processed": True
+        }
 
     except Exception:
-        frappe.log_error(title="Webhook Processing Error", message=frappe.get_traceback())
-        return {"acknowledged": False, "processed": False}
+        frappe.log_error(
+            title="Webhook Processing Error",
+            message=frappe.get_traceback()
+        )
+        return {
+            "acknowledged": False,
+            "processed": False
+        }

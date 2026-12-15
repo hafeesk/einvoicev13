@@ -129,7 +129,8 @@ einvoice_erpgulf/einvoice_erpgulf/
 │   │   └── providers/
 │   │       ├── flick/            # adapter.py, sales_json.py, purchase_json.py
 │   │       ├── marmin/adapter.py
-│   │       └── suntech/adapter.py
+│   │       ├── suntech/adapter.py
+│   │       └── amaudit/adapter.py
 │   ├── om/   profile.py, fixtures/, providers/      # Oman (PINT-OM)
 │   └── be/   profile.py, fixtures/, providers/      # Belgium (BIS 3.0)
 │

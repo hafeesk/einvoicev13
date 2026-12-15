@@ -494,7 +494,7 @@ class FynamicsAdapter(BaseAdapter):
     def _payment_means(self, doctype, doc):
         """Purchase Invoice: its own Payment Means Codes field. Sales Invoice:
         that field, else the code on the first Mode of Payment used."""
-        raw = doc.get("custom_payment_means_codes")
+        raw = doc.get("custom_payment_means_code")
         if not raw and doctype == "Sales Invoice":
             for row in doc.get("payments") or []:
                 if row.mode_of_payment:

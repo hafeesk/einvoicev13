@@ -20,9 +20,6 @@ Adapters live in countries/<cc>/providers/<asp>/; a country never imports
 another country's adapter.
 """
 
-
-from __future__ import annotations
-
 import frappe
 from frappe import _
 
@@ -105,8 +102,11 @@ def country_code_of(company):
 
 
 @frappe.whitelist()
-def get_ui_labels(company: str):
-	"""Labels the forms need (authority short name, provider wording)."""
+def get_ui_labels(company: str | None = None):
+	"""Labels the forms need (authority short name, provider wording).
+	Empty until the form has a company (a new invoice)."""
+	if not company:
+		return {}
 	try:
 		return get_profile(company).ui_labels()
 	except Exception:

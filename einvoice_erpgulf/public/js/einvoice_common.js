@@ -7,6 +7,10 @@
 window.einvoice_labels_cache = window.einvoice_labels_cache || {};
 
 function einvoice_ui_labels(company) {
+    // a new invoice has no company yet: no call, default labels
+    if (!company) {
+        return Promise.resolve({});
+    }
     const cache = window.einvoice_labels_cache;
     if (cache[company]) {
         return Promise.resolve(cache[company]);

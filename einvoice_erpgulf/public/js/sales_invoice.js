@@ -15,9 +15,9 @@ frappe.ui.form.on("Sales Invoice", {
                 () => {
 
                     frm.call({
-                        method: "einvoice_erpgulf.core.submit_sales.send_einvoice",
+                        method: "einvoice_erpgulf.core.submit_sales.generate_and_send_einvoice",
                         args: {
-                            invoice_name: frm.doc.name
+                            doc: frm.doc
                         },
                         freeze: true,
                         freeze_message: __("Generating and sending E-Invoice..."),
@@ -190,7 +190,7 @@ frappe.ui.form.on("Sales Invoice", {
 
 function toggle_return_against_field(frm) {
     if (!frm.doc.company) {
-        frm.set_df_property("custom_return_against_for_einvoice", "hidden", 1);
+        frm.set_df_property("custom_return_against_for_zatca", "hidden", 1);
         return;
     }
 
@@ -204,7 +204,7 @@ function toggle_return_against_field(frm) {
             cint(r.message.custom_allow_creditnote_without_original_invoice_in_the_system) == 1;
 
         frm.set_df_property(
-            "custom_return_against_for_einvoice",
+            "custom_return_against_for_zatca",
             "hidden",
             !show_field
         );
