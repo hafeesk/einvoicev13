@@ -34,6 +34,7 @@ from frappe.utils import now_datetime, strip_html
 
 from einvoice_erpgulf.core.base import BaseAdapter
 from einvoice_erpgulf.core.item_codes import hs_code_for
+from einvoice_erpgulf.countries.ae.profile import tin_from_trn
 
 AMAUDIT_PROVIDER_NAME = "Amaudit"
 AMAUDIT_TIMEOUT = 60
@@ -59,7 +60,14 @@ DISCREPANCY_REQUIRED_TYPES = ("381", "261")
 TWO = Decimal("0.01")
 
 # VAT categories whose tax amount must be 0.00 (N = profit margin scheme)
-NO_VAT_CATEGORIES = ("N", "E", "Z", "O")
+NO_VAT_CATEGORIES = ("N", "E", "Z", "O", "AE")
+
+# AE (reverse charge): the buyer accounts for the VAT, the invoice shows 0.00
+REVERSE_CHARGE_TEXT = "Reverse charge"
+
+# GTIN / EAN barcodes go out as the item standard identifier (IBT-157)
+GTIN_SCHEME = "0160"
+GTIN_BARCODE_TYPES = ("EAN", "EAN-8", "EAN-12", "EAN-13", "GTIN", "UPC", "UPC-A", "ISBN", "ISBN-13")
 
 # check labels (invoice detail) for the ERP write-back (checklist 2.4 / 2.5)
 VALIDATION_LABELS = {0: "N/A", 1: "Processing", 2: "Failed", 3: "Passed"}
@@ -427,6 +435,13 @@ class AmauditAdapter(BaseAdapter):
 			process_control = p.process_billing
 
 		built = self._build_lines(doc)
+		# reverse charge: the buyer self-accounts, so it must be VAT registered
+		if any(
+			v.get("vat_category_code") == "AE" for line in built["lines"] for v in line["vat_info"]
+		) and not buyer.get("vat_identifier"):
+			frappe.throw(
+				_("{0} has Reverse Charge (AE) lines: the buyer needs a TRN (Tax ID).").format(doc.name)
+			)
 		currency = (doc.currency or "").upper()
 		company_currency = (
 			frappe.get_cached_value("Company", doc.company, "default_currency") or p.currency
@@ -448,6 +463,8 @@ class AmauditAdapter(BaseAdapter):
 			detail["issue_time"] = issue_time
 		if built["allowances"]:
 			detail["allowances"] = built["allowances"]
+		if built["charges"]:
+			detail["charges"] = built["charges"]
 
 		if currency != company_currency:
 			detail["tax_currency_code"] = company_currency
@@ -592,8 +609,17 @@ class AmauditAdapter(BaseAdapter):
 
 	# ------------------------------------------------------------ parties
 	def _base_party(self, name, tax_id, peppol_id, label):
+		# A UAE party not (yet) registered on Peppol is still addressed by its
+		# TIN (scheme 0235 = first 10 digits of the TRN); the ASP reports it to
+		# the FTA even when it can't be delivered.
+		if not peppol_id and tax_id:
+			tin = tin_from_trn(tax_id)
+			if len(tin) == 10:
+				peppol_id = "0235:" + tin
 		if not peppol_id:
-			frappe.throw(_("{0} has no Peppol ID set.").format(label))
+			frappe.throw(
+				_("{0} has no Peppol ID and no 15-digit TRN to derive one from.").format(label)
+			)
 		value, scheme = self.profile.endpoint(peppol_id)
 		party = {
 			"name": name,
@@ -665,6 +691,13 @@ class AmauditAdapter(BaseAdapter):
 			self.settings.participant_id,
 			_("E-Invoice Provider Settings (Participant ID)"),
 		)
+		# Corporate Tax registration (IBT-032, TAX scheme): the TIN.
+		# A seller registered for Corporate Tax only has no TRN, so this is
+		# its only tax identifier.
+		party["tax_registration_identifier"] = tin
+		party["tax_registration_tax_scheme"] = "TAX"
+		if not party.get("vat_identifier") and is_seller:
+			party.pop("tax_scheme", None)
 		party.update(self._address_block(address))
 		self._add_legal_registration(party, company, required=is_seller)
 		return party
@@ -766,12 +799,14 @@ class AmauditAdapter(BaseAdapter):
 
 		category = doc.get("custom_vat_category")
 		exemption = doc.get("custom_vat_exemption_reason_code")
+		rcm_code = doc.get("custom_rcm_nature_code")
 		rate = None
 
 		if item.get("item_tax_template"):
 			template = frappe.get_cached_doc("Item Tax Template", item.item_tax_template)
 			category = template.get("custom_vat_category") or category
 			exemption = template.get("custom_vat_exemption_reason_code") or exemption
+			rcm_code = template.get("custom_rcm_nature_code") or rcm_code
 			if template.taxes:
 				rate = template.taxes[0].tax_rate
 			if not rate and not template.get("custom_vat_category"):
@@ -805,7 +840,9 @@ class AmauditAdapter(BaseAdapter):
 			rate = 5
 		elif code in NO_VAT_CATEGORIES:
 			rate = 0
-		return code, self.profile.dec(rate), exemption
+		if code != "AE":
+			rcm_code = None
+		return code, self.profile.dec(rate), exemption, rcm_code
 
 	def _item_codes(self, item):
 		"""Item type, HS code and SAC code for one invoice line. The line's own
@@ -842,6 +879,68 @@ class AmauditAdapter(BaseAdapter):
 			)
 		return item_type, hs_code, sac_code
 
+	def _gtin(self, item):
+		"""GTIN / EAN of the line: the row's barcode, else the Item's first
+		barcode of a GTIN-family type (Item Barcode table)."""
+		code = (item.get("barcode") or "").strip()
+		if not code and item.get("item_code"):
+			rows = frappe.get_all(
+				"Item Barcode",
+				filters={"parent": item.item_code, "parenttype": "Item"},
+				fields=["barcode", "barcode_type"],
+				order_by="idx asc",
+			)
+			code = next(
+				(
+					r.barcode
+					for r in rows
+					if (r.barcode_type or "").upper() in GTIN_BARCODE_TYPES and r.barcode
+				),
+				"",
+			)
+		code = code.strip()
+		# GTIN-8/12/13/14 are all digits
+		return code if code.isdigit() and len(code) in (8, 12, 13, 14) else ""
+
+	def _doc_charges(self, doc):
+		"""Freight / packing etc.: tax rows with charge type "Actual" whose
+		account isn't a Tax account. Each is a document-level charge (BG-21)
+		in the invoice's VAT category. Include the charge in VAT by putting
+		the VAT row after it as "On Previous Row Total"."""
+		p = self.profile
+		charges, total = [], Decimal("0")
+		for row in doc.get("taxes") or []:
+			if row.get("charge_type") != "Actual" or not row.get("account_head"):
+				continue
+			if frappe.get_cached_value("Account", row.account_head, "account_type") == "Tax":
+				continue
+			amount = abs(p.dec(row.get("tax_amount"))).quantize(TWO, ROUND_HALF_UP)
+			if not amount:
+				continue
+			code = self.profile.tax_category_code(doc.get("custom_vat_category")) or "S"
+			if code == "AE":
+				code = "S"
+			rate = Decimal("0") if code in NO_VAT_CATEGORIES else Decimal("5")
+			vat_info = {"vat_category_code": code, "vat_rate": p.money(rate), "tax_scheme": "VAT"}
+			if code == "E" and doc.get("custom_vat_exemption_reason_code"):
+				ex_code, ex_text = p.split_code(doc.custom_vat_exemption_reason_code)
+				vat_info["vat_exemption_reason_code"] = ex_code
+				vat_info["vat_exemption_reason_text"] = ex_text
+			charges.append(
+				{
+					"amount": p.money(amount),
+					"reason": (strip_html(row.get("description") or "") or _("Charge")).strip()[:100],
+					# UNCL7161: FC freight, ABK miscellaneous
+					"reason_code": "FC" if "freight" in (row.get("description") or "").lower() else "ABK",
+					"vat_category_code": code,
+					"tax_scheme_code": "VAT",
+					"vat_rate": p.money(rate),
+					"_vat_info": vat_info,
+				}
+			)
+			total += amount
+		return charges, total
+
 	def _build_lines(self, doc):
 		"""Lines carry the item amount before the invoice-level discount; that
 		discount (item amount - item net_amount) goes out as document-level
@@ -854,7 +953,7 @@ class AmauditAdapter(BaseAdapter):
 		line_total = Decimal("0")
 
 		for idx, item in enumerate(doc.items, 1):
-			vat_code, rate, exemption = self._item_tax(doc, item)
+			vat_code, rate, exemption, rcm_code = self._item_tax(doc, item)
 			qty = abs(p.dec(item.qty))
 			net_amount = abs(p.dec(item.net_amount)).quantize(TWO, ROUND_HALF_UP)
 			gross_amount = (
@@ -874,6 +973,17 @@ class AmauditAdapter(BaseAdapter):
 				ex_code, ex_text = p.split_code(exemption)
 				vat_info["vat_exemption_reason_code"] = ex_code
 				vat_info["vat_exemption_reason_text"] = ex_text
+			elif vat_code == "AE":
+				if not rcm_code:
+					frappe.throw(
+						_(
+							"Item {0} (row {1}) is VAT Reverse Charge but has no RCM Nature Code: set it "
+							"on its Item Tax Template or on the invoice."
+						).format(item.item_code, item.idx)
+					)
+				vat_info["vat_exemption_reason_text"] = REVERSE_CHARGE_TEXT
+				if exemption:
+					vat_info["vat_exemption_reason_code"] = p.split_code(exemption)[0]
 
 			line = {
 				"line_id": str(item.get("idx") or idx),
@@ -892,6 +1002,21 @@ class AmauditAdapter(BaseAdapter):
 			}
 			if item.get("item_code"):
 				line["item_sellers_identifier"] = item.item_code
+
+			# line discount (IBT-147 / IBT-148): price list rate -> rate
+			list_price = abs(p.dec(item.get("price_list_rate") or 0))
+			if not tax_inclusive and qty and list_price > price:
+				line["item_gross_price"] = p.qty(list_price)
+				line["item_price_discount"] = p.qty(list_price - price)
+
+			gtin = self._gtin(item)
+			if gtin:
+				line["item_standard_identifier"] = gtin
+				line["item_standard_identifier_scheme"] = GTIN_SCHEME
+
+			# reverse charge: RCM nature code (Article 48 goods)
+			if rcm_code:
+				line["type_of_goods_or_services"] = p.split_code(rcm_code)[0]
 			if item.get("purchase_order"):
 				line["purchase_order_reference"] = item.purchase_order
 			if item.get("cost_center"):
@@ -919,9 +1044,20 @@ class AmauditAdapter(BaseAdapter):
 			if discount:
 				allowances[key] = allowances.get(key, Decimal("0")) + discount
 
+		# Document-level charges (freight, packing...): "Actual" tax rows on a
+		# non-tax account. They add to the taxable amount of the invoice's VAT
+		# category and are not part of the VAT total.
+		charges, charge_total = self._doc_charges(doc)
+		for charge in charges:
+			key = (charge["vat_category_code"], p.dec(charge["vat_rate"]))
+			row = breakdown.setdefault(key, {"taxable": Decimal("0"), "vat_info": charge["_vat_info"]})
+			row["taxable"] += p.dec(charge["amount"])
+
 		# VAT per category; the last category absorbs any rounding difference
 		# so the breakdown adds up to the invoice's own tax total.
-		doc_vat = abs(p.dec(doc.get("total_taxes_and_charges"))).quantize(TWO, ROUND_HALF_UP)
+		doc_vat = (
+			abs(p.dec(doc.get("total_taxes_and_charges"))) - charge_total
+		).quantize(TWO, ROUND_HALF_UP)
 		vat_breakdowns, vat_total = [], Decimal("0")
 		keys = list(breakdown)
 		# categories that carry no VAT (margin scheme N, exempt, zero-rated,
@@ -943,9 +1079,10 @@ class AmauditAdapter(BaseAdapter):
 				"vat_category_rate": p.money(rate),
 				"tax_scheme_code": "VAT",
 			}
-			if vat_code == "E":
-				entry["vat_exemption_reason_code"] = row["vat_info"].get("vat_exemption_reason_code")
-				entry["vat_exemption_reason_text"] = row["vat_info"].get("vat_exemption_reason_text")
+			if vat_code in ("E", "AE"):
+				for field in ("vat_exemption_reason_code", "vat_exemption_reason_text"):
+					if row["vat_info"].get(field):
+						entry[field] = row["vat_info"][field]
 			vat_breakdowns.append(entry)
 
 		allowance_rows = [
@@ -960,9 +1097,14 @@ class AmauditAdapter(BaseAdapter):
 			for (vat_code, rate), amount in allowances.items()
 		]
 
+		for charge in charges:
+			charge.pop("_vat_info", None)
+
 		return {
 			"lines": lines,
 			"allowances": allowance_rows,
+			"charges": charges,
+			"charge_total": charge_total,
 			"vat_breakdowns": vat_breakdowns,
 			"line_total": line_total,
 			"allowance_total": sum(allowances.values(), Decimal("0")),
@@ -972,7 +1114,7 @@ class AmauditAdapter(BaseAdapter):
 
 	def _totals(self, doc, built, conversion_rate):
 		p = self.profile
-		without_vat = built["line_total"] - built["allowance_total"]
+		without_vat = built["line_total"] - built["allowance_total"] + built["charge_total"]
 		with_vat = without_vat + built["vat_total"]
 
 		rounding = p.dec(doc.get("rounding_adjustment"))
@@ -987,7 +1129,7 @@ class AmauditAdapter(BaseAdapter):
 		return {
 			"sum_of_invoice_line_net_amount": p.money(built["line_total"]),
 			"sum_of_allowances_on_document_level": p.money(built["allowance_total"]),
-			"sum_of_charges_on_document_level": p.money(0),
+			"sum_of_charges_on_document_level": p.money(built["charge_total"]),
 			"invoice_total_amount_without_vat": p.money(without_vat),
 			"invoice_total_vat_amount": p.money(built["vat_total"]),
 			"invoice_total_amount_with_vat": p.money(with_vat),
@@ -1481,21 +1623,65 @@ def pull_incoming_invoices(provider_settings: str | None = None):
 
 
 # ---------------------------------------------------------------- webhook
-def _verify_amaudit_jwt(token):
+def _secret_variants(secret):
+	"""The secret as typed, trimmed, and base64-decoded (some portals show
+	the HMAC key base64-encoded)."""
+	import base64
+
+	out = []
+	for s in (secret, (secret or "").strip()):
+		if s and s.encode() not in out:
+			out.append(s.encode())
+	raw = (secret or "").strip()
+	for decode in (base64.b64decode, base64.urlsafe_b64decode):
+		try:
+			key = decode(raw + "=" * (-len(raw) % 4))
+			if key and key not in out:
+				out.append(key)
+		except Exception:
+			pass
+	return out
+
+
+def _verify_amaudit_jwt(token, reasons=None):
 	"""Try each enabled Amaudit settings row's Webhook Secret (HS256 JWT).
-	Returns the matching settings doc, or None."""
+	Returns the matching settings doc, or None; why each try failed is
+	appended to reasons."""
 	import jwt
 
-	for settings in _enabled_settings():
+	reasons = reasons if reasons is not None else []
+	rows = _enabled_settings()
+	if not rows:
+		reasons.append("no enabled Amaudit E-Invoice Provider Settings")
+	for settings in rows:
 		secret = settings.get_password("webhook_secret", raise_exception=False)
 		if not secret:
+			reasons.append(f"{settings.name}: Webhook Secret is empty")
 			continue
-		try:
-			jwt.decode(token, secret, algorithms=["HS256", "HS384", "HS512"], options={"verify_aud": False})
-			return settings
-		except Exception:
-			continue
+		for key in _secret_variants(secret):
+			try:
+				jwt.decode(
+					token,
+					key,
+					algorithms=["HS256", "HS384", "HS512"],
+					options={"verify_aud": False, "verify_iss": False},
+					leeway=300,  # server clock drift
+				)
+				return settings
+			except Exception as e:
+				reasons.append(f"{settings.name}: {type(e).__name__}: {e}")
 	return None
+
+
+def _webhook_token():
+	"""Amaudit's JWT: X-TCA-Token, else any Bearer / token header or a
+	?token= query value (nginx may drop or rename custom headers)."""
+	headers = frappe.request.headers
+	for name in (AMAUDIT_WEBHOOK_HEADER, "X-Tca-Token", "X-Webhook-Token", "X-Signature", "Authorization"):
+		value = (headers.get(name) or "").strip()
+		if value:
+			return value[7:].strip() if value.lower().startswith("bearer ") else value
+	return (frappe.form_dict.get("token") or "").strip()
 
 
 @frappe.whitelist(
@@ -1512,12 +1698,16 @@ def amaudit_webhook_listener():
 		frappe.local.response["http_status_code"] = 400
 		return {"received": False, "error": "invalid JSON"}
 
-	auth = (frappe.request.headers.get(AMAUDIT_WEBHOOK_HEADER) or "").strip()
-	token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
-	settings = _verify_amaudit_jwt(token) if token else None
+	token = _webhook_token()
+	reasons = []
+	settings = _verify_amaudit_jwt(token, reasons) if token else None
 	if not settings:
+		header_names = ", ".join(sorted(frappe.request.headers.keys()))
 		frappe.log_error(
-			f"Amaudit webhook rejected - JWT not verified. Body: {raw_body}", "Amaudit Webhook Auth Failed"
+			"Amaudit webhook rejected - JWT not verified.\n"
+			f"Token found: {'yes' if token else 'NO (no X-TCA-Token header)'}\n"
+			f"Reasons: {reasons}\nHeaders received: {header_names}\nBody: {raw_body}",
+			"Amaudit Webhook Auth Failed",
 		)
 		frappe.local.response["http_status_code"] = 401
 		return {"received": False, "error": "signature verification failed"}

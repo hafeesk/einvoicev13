@@ -21,6 +21,18 @@ def _final_statuses(adapter):
     return tuple(s.lower() for s in _flag(adapter, "FINAL_REPORTING_STATUSES", profile_default))
 
 
+def _has_provider(company):
+    """True when the company has a provider selected and an enabled
+    E-Invoice Provider Settings row for it."""
+    provider = frappe.db.get_value("Company", company, "custom_einvoice_provider")
+    return bool(
+        provider
+        and frappe.db.exists(
+            "E-Invoice Provider Settings", {"company": company, "provider": provider, "enabled": 1}
+        )
+    )
+
+
 def _adapter_for(doc):
     return get_adapter(get_active_provider_settings(doc.company))
 
@@ -83,6 +95,14 @@ def sync_pending_invoices():
     invoices from the last SYNC_LOOKBACK_DAYS days that have a Document ID
     and are not final yet, or are still missing XML / PDF."""
     since = frappe.utils.add_days(frappe.utils.nowdate(), -SYNC_LOOKBACK_DAYS)
+    enabled = {}
+    # only companies that use e-invoicing; otherwise their invoices fill the
+    # batch and the real ones are never reached
+    companies = [
+        c for c in frappe.get_all("Company", pluck="name") if _has_provider(c)
+    ]
+    if not companies:
+        return
 
     for doctype in INVOICE_DOCTYPES:
         rows = frappe.get_all(
@@ -91,6 +111,7 @@ def sync_pending_invoices():
                 "docstatus": 1,
                 "custom_document_id": ["is", "set"],
                 "posting_date": [">=", since],
+                "company": ["in", companies],
             },
             or_filters=[
                 [doctype, "custom_reporting_status", "is", "not set"],
@@ -98,12 +119,17 @@ def sync_pending_invoices():
                 [doctype, "custom_document_xml", "is", "not set"],
                 [doctype, "custom_document_pdf", "is", "not set"],
             ],
-            fields=["name", "custom_reporting_status", "custom_document_xml", "custom_document_pdf"],
+            fields=["name", "company", "custom_reporting_status", "custom_document_xml", "custom_document_pdf"],
             order_by="modified asc",
             limit=SYNC_BATCH_SIZE,
         )
 
         for row in rows:
+            # skip companies that don't use e-invoicing (no provider selected)
+            if row.company not in enabled:
+                enabled[row.company] = _has_provider(row.company)
+            if not enabled[row.company]:
+                continue
             try:
                 doc = frappe.get_doc(doctype, row.name)
                 adapter = _adapter_for(doc)

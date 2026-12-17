@@ -58,6 +58,13 @@ EDITABLE = ("DRAFT", "VALIDATION_FAILED", "REJECTED", "TRANSMISSION_FAILED")
 
 TWO = Decimal("0.01")
 
+# categories that carry no VAT: line and breakdown tax 0.00, rate 0
+# (AE reverse charge: the buyer accounts for it, ibr-162-ae)
+NO_VAT_CATEGORIES = ("N", "E", "Z", "O", "AE")
+
+# GTIN / EAN barcodes -> itemStandardId (IBT-157, required on AE lines)
+GTIN_BARCODE_TYPES = ("EAN", "EAN-8", "EAN-12", "EAN-13", "GTIN", "UPC", "UPC-A", "ISBN", "ISBN-13")
+
 
 def _n(value):
 	"""Decimal / numeric string -> float for the JSON body (the API takes numbers)."""
@@ -238,13 +245,17 @@ class TronstrideAdapter(BaseAdapter):
 			buyer = self._party_from_customer(doc)
 
 		built = self._build_lines(doc)
+		if any(line.get("taxCategory") == "AE" for line in built["lines"]) and not buyer.get("VatTrn"):
+			frappe.throw(
+				_("{0} has Reverse Charge (AE) lines: the buyer needs a TRN (Tax ID).").format(doc.name)
+			)
 		currency = (doc.currency or "").upper()
 		company_currency = (
 			frappe.get_cached_value("Company", doc.company, "default_currency") or p.currency
 		).upper()
 		conversion_rate = p.dec(doc.conversion_rate or 1)
 
-		without_vat = built["line_total"] - built["allowance_total"]
+		without_vat = built["line_total"] - built["allowance_total"] + built["charge_total"]
 		with_vat = without_vat + built["vat_total"]
 		rounding = p.dec(doc.get("rounding_adjustment"))
 		if is_return:
@@ -276,7 +287,7 @@ class TronstrideAdapter(BaseAdapter):
 			"customerParticipantId": buyer.pop("ParticipantId", None),
 			"lineExtensionTotal": _n(p.money(built["line_total"])),
 			"docLevelDiscount": _n(p.money(built["allowance_total"])),
-			"docLevelCharges": 0.0,
+			"docLevelCharges": _n(p.money(built["charge_total"])),
 			"taxAmount": _n(p.money(built["vat_total"])),
 			"totalIncludingTax": _n(p.money(with_vat)),
 			"prepaidAmount": _n(p.money(paid)) if paid else None,
@@ -406,7 +417,10 @@ class TronstrideAdapter(BaseAdapter):
 			"Name": company.company_name,
 			"RegisteredName": company.company_name,
 			"VatTrn": _s(self.settings.get("trn") or doc.get("company_tax_id") or company.tax_id),
-			"OtherId": _tin(self.settings.get("trn") or doc.get("company_tax_id") or company.tax_id),
+			# TIN (IBT-032): from the TRN, else the Participant ID - a seller
+			# registered for Corporate Tax only has a TIN and no TRN (480)
+			"OtherId": _tin(self.settings.get("trn") or doc.get("company_tax_id") or company.tax_id)
+			or _tin_from_participant(self.settings.get("participant_id")),
 			"VatScheme": "VAT",
 			"ParticipantId": self._participant(self.settings.get("participant_id")),
 		}
@@ -492,22 +506,108 @@ class TronstrideAdapter(BaseAdapter):
 
 	# -------------------------------------------------------------- lines
 	def _item_tax(self, doc, item):
+		"""VAT category / rate / exemption / RCM code for one item: Item Tax
+		Template first, then the invoice. The rate comes from the template,
+		else the row's item-wise tax, else the first tax row with a rate.
+		S is always 5%; the no-VAT categories (Z E O N AE) always 0%."""
 		category = doc.get("custom_vat_category")
 		exemption = doc.get("custom_vat_exemption_reason_code")
-		rate = doc.taxes[0].rate if doc.get("taxes") else 0
+		rcm_code = doc.get("custom_rcm_nature_code")
+		rate = None
 		if item.get("item_tax_template"):
 			template = frappe.get_cached_doc("Item Tax Template", item.item_tax_template)
 			category = template.get("custom_vat_category") or category
 			exemption = template.get("custom_vat_exemption_reason_code") or exemption
+			rcm_code = template.get("custom_rcm_nature_code") or rcm_code
 			if template.taxes:
 				rate = template.taxes[0].tax_rate
+			if not rate and not template.get("custom_vat_category"):
+				frappe.throw(
+					_(
+						"Item Tax Template {0} (item {1}) charges 0% but has no VAT Category. Open the "
+						"template and set VAT Category: Z - Zero rated, E - Exempt (with a reason), "
+						"AE - Reverse charge or N - Margin scheme."
+					).format(item.item_tax_template, item.item_code),
+					title=_("VAT Category Missing"),
+				)
+		if rate is None and item.get("item_tax_rate"):
+			try:
+				rates = [float(v) for v in (json.loads(item.item_tax_rate) or {}).values()]
+				rate = max(rates) if rates else None
+			except (ValueError, TypeError):
+				rate = None
+		if rate is None:
+			rate = next((t.rate for t in (doc.get("taxes") or []) if t.get("rate")), 0)
 		if not category:
 			frappe.throw(
 				_("Set a VAT Category on {0} or on Item {1}'s Item Tax Template.").format(
 					doc.name, item.item_code
 				)
 			)
-		return self.profile.tax_category_code(category), self.profile.dec(rate), exemption
+		code = self.profile.tax_category_code(category)
+		if code == "S" and not rate:
+			rate = 5
+		elif code in NO_VAT_CATEGORIES:
+			rate = 0
+		if code != "AE":
+			rcm_code = None
+		return code, self.profile.dec(rate), exemption, rcm_code
+
+	def _gtin(self, item):
+		"""GTIN / EAN: the row's barcode, else the Item's first GTIN-type barcode."""
+		code = (item.get("barcode") or "").strip()
+		if not code and item.get("item_code"):
+			rows = frappe.get_all(
+				"Item Barcode",
+				filters={"parent": item.item_code, "parenttype": "Item"},
+				fields=["barcode", "barcode_type"],
+				order_by="idx asc",
+			)
+			code = next(
+				(r.barcode for r in rows if (r.barcode_type or "").upper() in GTIN_BARCODE_TYPES and r.barcode),
+				"",
+			)
+		code = (code or "").strip()
+		return code if code.isdigit() and len(code) in (8, 12, 13, 14) else None
+
+	def _doc_charges(self, doc):
+		"""Freight / packing etc.: "Actual" tax rows on a non-Tax account, sent
+		as document-level charges (isCharge true) in the invoice's VAT
+		category. For VAT on them, put the VAT row after them as
+		"On Previous Row Total"."""
+		p = self.profile
+		rows, total = [], Decimal("0")
+		for row in doc.get("taxes") or []:
+			if row.get("charge_type") != "Actual" or not row.get("account_head"):
+				continue
+			if frappe.get_cached_value("Account", row.account_head, "account_type") == "Tax":
+				continue
+			amount = abs(p.dec(row.get("tax_amount"))).quantize(TWO, ROUND_HALF_UP)
+			if not amount:
+				continue
+			code = p.tax_category_code(doc.get("custom_vat_category")) or "S"
+			if code == "AE":
+				code = "S"
+			rate = Decimal("0") if code in NO_VAT_CATEGORIES else Decimal("5")
+			description = strip_html(row.get("description") or "").strip()
+			charge = {
+				"level": "document",
+				"isCharge": True,
+				# UNCL7161: FC freight, ABK miscellaneous
+				"reasonCode": "FC" if "freight" in description.lower() else "ABK",
+				"reason": (description or _("Charge"))[:100],
+				"amount": _n(p.money(amount)),
+				"taxCategory": code,
+				"taxPercent": _n(p.money(rate)),
+				"taxScheme": "VAT",
+			}
+			if code == "E" and doc.get("custom_vat_exemption_reason_code"):
+				charge["taxExemptReasonCode"], charge["taxExemptReason"] = p.split_code(
+					doc.custom_vat_exemption_reason_code
+				)
+			rows.append((charge, code, rate, amount))
+			total += amount
+		return rows, total
 
 	def _item_type(self, item):
 		raw = item.get("custom_item_type_codes") or (
@@ -525,12 +625,21 @@ class TronstrideAdapter(BaseAdapter):
 		line_total = Decimal("0")
 
 		for idx, item in enumerate(doc.items, 1):
-			vat_code, rate, exemption = self._item_tax(doc, item)
+			vat_code, rate, exemption, rcm_code = self._item_tax(doc, item)
 			qty = abs(p.dec(item.qty))
 			net_amount = abs(p.dec(item.net_amount)).quantize(TWO, ROUND_HALF_UP)
 			gross = net_amount if tax_inclusive else abs(p.dec(item.amount)).quantize(TWO, ROUND_HALF_UP)
 			price = (gross / qty) if qty else Decimal("0")
-			line_tax = (gross * rate / 100).quantize(TWO, ROUND_HALF_UP)
+			line_tax = (
+				Decimal("0") if vat_code in NO_VAT_CATEGORIES else (gross * rate / 100).quantize(TWO, ROUND_HALF_UP)
+			)
+			# line discount (IBT-136): unitPrice is the price before discount
+			# (price list rate); lineNetAmount = qty x unitPrice - discount
+			unit_price, line_discount = price, Decimal("0")
+			list_price = abs(p.dec(item.get("price_list_rate") or 0))
+			if not tax_inclusive and qty and list_price > price:
+				unit_price = list_price
+				line_discount = (list_price * qty - gross).quantize(TWO, ROUND_HALF_UP)
 			line_total += gross
 			uom = p.uom_to_unece(item.get("uom"))
 
@@ -542,10 +651,10 @@ class TronstrideAdapter(BaseAdapter):
 				"itemTypeGoodsServices": self._item_type(item),
 				"quantity": _n(p.qty(qty)),
 				"quantityUom": uom,
-				"unitPrice": _n(p.qty(price)),
+				"unitPrice": _n(p.qty(unit_price)),
 				"priceBaseQty": 1,
 				"priceBaseQtyUom": uom,
-				"lineDiscountAmount": 0,
+				"lineDiscountAmount": _n(p.money(line_discount)),
 				"lineChargeAmount": 0,
 				"lineNetAmount": _n(p.money(gross)),
 				"taxCategory": vat_code,
@@ -562,6 +671,26 @@ class TronstrideAdapter(BaseAdapter):
 						_("Item {0} is VAT-exempt but has no VAT Exemption Reason Code.").format(item.item_code)
 					)
 				line["vatExemptReasonCode"], line["vatExemptReasonText"] = p.split_code(exemption)
+			gtin = self._gtin(item)
+			if gtin:
+				line["itemStandardId"] = gtin
+			if vat_code == "AE":
+				# reverse charge: rcmCode (BTAE-09) and GTIN required (ibr-162/166/174-ae)
+				if not rcm_code:
+					frappe.throw(
+						_(
+							"Item {0} (row {1}) is VAT Reverse Charge but has no RCM Nature Code: set it "
+							"on its Item Tax Template or on the invoice."
+						).format(item.item_code, item.idx)
+					)
+				if not gtin:
+					frappe.throw(
+						_(
+							"Item {0} (row {1}) is VAT Reverse Charge: TronStride needs its GTIN. Add an "
+							"EAN / GTIN barcode on the Item (Barcodes table)."
+						).format(item.item_code, item.idx)
+					)
+				line["rcmCode"] = p.split_code(rcm_code)[0]
 			lines.append({k: v for k, v in line.items() if v is not None})
 
 			key = (vat_code, rate)
@@ -570,13 +699,23 @@ class TronstrideAdapter(BaseAdapter):
 			if gross - net_amount:
 				allowances[key] = allowances.get(key, Decimal("0")) + (gross - net_amount)
 
-		# VAT per category; the last absorbs rounding so it matches the invoice
-		doc_vat = abs(p.dec(doc.get("total_taxes_and_charges"))).quantize(TWO, ROUND_HALF_UP)
+		# document-level charges add to their category's taxable amount and
+		# are not part of the VAT total
+		charges, charge_total = self._doc_charges(doc)
+		for _charge, code, rate, amount in charges:
+			row = breakdown.setdefault((code, rate), {"taxable": Decimal("0"), "exemption": None})
+			row["taxable"] += amount
+
+		# VAT per category; the last taxed one absorbs rounding so it matches
+		# the invoice. No-VAT categories always 0.00.
+		doc_vat = (abs(p.dec(doc.get("total_taxes_and_charges"))) - charge_total).quantize(
+			TWO, ROUND_HALF_UP
+		)
 		vat_total = Decimal("0")
-		keys = list(breakdown)
-		for i, (vat_code, rate) in enumerate(keys):
-			tax = (breakdown[(vat_code, rate)]["taxable"] * rate / 100).quantize(TWO, ROUND_HALF_UP)
-			if i == len(keys) - 1 and doc_vat and abs(doc_vat - (vat_total + tax)) < Decimal("1"):
+		taxed = [k for k in breakdown if k[0] not in NO_VAT_CATEGORIES]
+		for key in taxed:
+			tax = (breakdown[key]["taxable"] * key[1] / 100).quantize(TWO, ROUND_HALF_UP)
+			if key == taxed[-1] and doc_vat and abs(doc_vat - (vat_total + tax)) < Decimal("1"):
 				tax = doc_vat - vat_total
 			vat_total += tax
 
@@ -598,9 +737,12 @@ class TronstrideAdapter(BaseAdapter):
 				)
 			allowance_rows.append(row)
 
+		allowance_rows.extend(c[0] for c in charges)
+
 		return {
 			"lines": lines,
 			"allowances": allowance_rows,
+			"charge_total": charge_total,
 			"line_total": line_total,
 			"allowance_total": sum(allowances.values(), Decimal("0")),
 			"vat_total": vat_total,
@@ -726,6 +868,12 @@ def _tin(trn):
 	return digits[:10] if len(digits) == 15 and digits[0] == "1" else None
 
 
+def _tin_from_participant(participant_id):
+	"""'0235:1234567890' -> '1234567890' (a 10-digit TIN starting with 1)."""
+	value = (participant_id or "").split(":")[-1].strip()
+	return value if value.isdigit() and len(value) == 10 and value[0] == "1" else None
+
+
 def _tin_endpoint(trn):
 	"""UAE TRN (15 digits) -> Peppol ID "0235:<TIN>", the TIN being its first
 	10 digits. A buyer whose electronic address is its TIN (1XXXXXXXXX) needs
@@ -777,26 +925,59 @@ def _webhook_secrets():
 		secret = frappe.get_doc("E-Invoice Provider Settings", name).get_password(
 			"webhook_secret", raise_exception=False
 		)
-		if secret:
-			secrets.append(secret.strip())
+		# as stored and trimmed (a pasted secret often carries a space / newline)
+		for value in (secret, (secret or "").strip()):
+			if value and value not in secrets:
+				secrets.append(value)
 	return secrets
 
 
-def _signature_ok(raw_body, header, secrets, max_age=300):
-	"""X-Aigentrix-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)> (§10.8)."""
+def _signature_header():
+	"""X-Aigentrix-Signature, under the spellings proxies sometimes produce."""
+	headers = frappe.request.headers
+	for name in ("X-Aigentrix-Signature", "X-Aigentrix-Signature-256", "X-Signature", "X-Webhook-Signature"):
+		value = (headers.get(name) or "").strip()
+		if value:
+			return value
+	return ""
+
+
+def _signature_ok(raw_body, header, secrets, max_age=600, reasons=None):
+	"""X-Aigentrix-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)> (§10.8).
+	Also accepts a bare hex HMAC of the body. Why it failed goes to reasons."""
 	import hashlib
 	import hmac
 	import time
 
-	parts = dict(p.strip().split("=", 1) for p in (header or "").split(",") if "=" in p)
-	t, v1 = parts.get("t"), parts.get("v1")
-	if not t or not v1 or not t.isdigit() or abs(time.time() - int(t)) > max_age:
+	reasons = reasons if reasons is not None else []
+	if not header:
+		reasons.append("no X-Aigentrix-Signature header")
 		return False
-	message = f"{t}.{raw_body}".encode()
-	return any(
-		hmac.compare_digest(hmac.new(secret.encode(), message, hashlib.sha256).hexdigest(), v1)
-		for secret in secrets
-	)
+	parts = dict(p.strip().split("=", 1) for p in header.split(",") if "=" in p)
+	t, v1 = parts.get("t"), parts.get("v1") or parts.get("sha256")
+
+	def digest(secret, message):
+		return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+	if not v1:
+		# bare signature: HMAC of the body alone
+		bare = header.split("=", 1)[-1].strip().lower()
+		if any(hmac.compare_digest(digest(s, raw_body.encode()), bare) for s in secrets):
+			return True
+		reasons.append("header has no t= / v1= parts and is not an HMAC of the body")
+		return False
+	if t and t.isdigit():
+		age = abs(time.time() - int(t))
+		if age > max_age:
+			reasons.append(f"timestamp {t} is {int(age)} s from server time (check the server clock)")
+			return False
+		messages = [f"{t}.{raw_body}".encode()]
+	else:
+		messages = [raw_body.encode()]
+	if any(hmac.compare_digest(digest(s, m), v1.lower()) for s in secrets for m in messages):
+		return True
+	reasons.append(f"HMAC mismatch with {len(secrets)} secret variant(s): Webhook Secret differs from the subscription's")
+	return False
 
 
 @frappe.whitelist(
@@ -835,8 +1016,15 @@ def tronstride_webhook_listener():
 		)
 		return None
 
-	if not _signature_ok(raw_body, frappe.request.headers.get("X-Aigentrix-Signature"), secrets):
-		frappe.log_error(f"Signature not verified. Body: {raw_body[:2000]}", "TronStride Webhook Auth Failed")
+	reasons = []
+	if not _signature_ok(raw_body, _signature_header(), secrets, reasons=reasons):
+		frappe.log_error(
+			"Signature not verified.\n"
+			f"Reasons: {reasons}\n"
+			f"Headers received: {', '.join(sorted(frappe.request.headers.keys()))}\n"
+			f"Body: {raw_body[:2000]}",
+			"TronStride Webhook Auth Failed",
+		)
 		frappe.local.response["http_status_code"] = 401
 		return {"received": False, "error": "signature verification failed"}
 
