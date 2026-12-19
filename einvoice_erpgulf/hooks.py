@@ -124,6 +124,9 @@ doc_events = {
         "validate": "einvoice_erpgulf.core.validation.validate_company_provider",
     },
     "Sales Invoice": {
+        # Applies the credit-note return-validation patch in every worker (v13 caches
+        # hooks, so an import at the bottom of hooks.py would not run after the first load)
+        "before_validate": "einvoice_erpgulf.core.return_validation.ensure_patched",
         # "on_submit": "einvoice_erpgulf.core.submit_sales.generate_and_send_einvoice",
         "before_submit": "einvoice_erpgulf.core.validation.validate_accredited_service_provider",
         "before_cancel": "einvoice_erpgulf.core.validation.block_cancel_if_reported",
@@ -165,4 +168,3 @@ scheduler_events = {
     ],
 }
 
-import einvoice_erpgulf.core.return_validation  # noqa: E402,F401

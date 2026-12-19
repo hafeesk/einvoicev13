@@ -1,2 +1,3 @@
 # Frappe v13 has no [pre_model_sync] / [post_model_sync] sections: every
 # non-comment line here is run as a patch, so list patches without headers.
+einvoice_erpgulf.patches.fix_payment_means_codes_fieldname

@@ -17,7 +17,7 @@
   "dt": "Mode of Payment",
   "fetch_from": null,
   "fetch_if_empty": 0,
-  "fieldname": "custom_payment_means_code",
+  "fieldname": "custom_payment_means_codes",
   "fieldtype": "Select",
   "hidden": 0,
   "hide_border": 0,

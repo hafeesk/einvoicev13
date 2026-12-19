@@ -16,4 +16,10 @@ def custom_validate_returned_items(doc):
     return _original_validate_returned_items(doc)
 
 
-spr.validate_returned_items = custom_validate_returned_items
+if not getattr(spr.validate_returned_items, "_einvoice_patched", False):
+    custom_validate_returned_items._einvoice_patched = True
+    spr.validate_returned_items = custom_validate_returned_items
+
+
+def ensure_patched(doc=None, method=None):
+    """doc_events hook: importing this module applies the patch above."""
