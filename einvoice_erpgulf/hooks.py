@@ -165,6 +165,8 @@ scheduler_events = {
     "hourly": [
         "einvoice_erpgulf.countries.ae.providers.amaudit.adapter.scheduled_pull_incoming",
         "einvoice_erpgulf.countries.ae.providers.amaudit.adapter.scheduled_attention_and_alerts",
+        # TronStride: received supplier invoices (Get List of Invoices, type=INBOUND)
+        "einvoice_erpgulf.countries.ae.providers.tronstride.adapter.scheduled_pull_incoming",
     ],
 }
 

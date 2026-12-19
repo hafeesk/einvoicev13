@@ -9,10 +9,13 @@ The Aigentrix company id goes in "Provider Company ID" on the settings row.
     DELETE /external/api/v1/eInvoiceEntry              [ids] (DRAFT / failed only)
     GET    /external/api/v1/print/xml/{id}?fileName=   PDF (Jasper)
     GET    /external/api/v1/print/orgxml/{id}?fileName= raw Peppol XML
+    GET    /external/api/v1/eInvoiceEntry?type=INBOUND  received (supplier) invoices
 
 Entry status: DRAFT -> VALID -> SUBMITTED, or VALIDATION_FAILED / REJECTED.
 Everything national (VAT codes, emirates, units) comes from self.profile.
 """
+
+from __future__ import annotations
 
 import json
 from decimal import ROUND_HALF_UP, Decimal
@@ -57,6 +60,11 @@ STATUS_TO_REPORTING = {
 EDITABLE = ("DRAFT", "VALIDATION_FAILED", "REJECTED", "TRANSMISSION_FAILED")
 
 TWO = Decimal("0.01")
+
+# Get List of Invoices: received supplier documents
+INBOUND_PAGE_SIZE = 100
+CREDIT_NOTE_TYPES = ("381", "81")
+SELF_BILLED_TYPES = ("389", "261")  # raised for us by our buyer: receivables
 
 # categories that carry no VAT: line and breakdown tax 0.00, rate 0
 # (AE reverse charge: the buyer accounts for it, ibr-162-ae)
@@ -853,6 +861,103 @@ class TronstrideAdapter(BaseAdapter):
 		)
 
 
+	# ===================================================== incoming invoices
+	def pull_incoming_invoices(self):
+		"""Get List of Invoices with type=INBOUND: keep every received supplier
+		document as an E-Invoice Incoming Invoice (the "Get FTA Incoming
+		Invoices" import on Purchase Invoice reads these). Entries already
+		kept are skipped. Returns the number of records created."""
+		created, page = 0, 0
+		while True:
+			response = self._request(
+				"GET",
+				"/eInvoiceEntry",
+				params={
+					"companyId": self._company_id(),
+					"type": "INBOUND",
+					"page": page,
+					"perPage": INBOUND_PAGE_SIZE,
+				},
+			)
+			if response.status_code != 200:
+				frappe.throw(_("Tronstride API Error ({0}): {1}").format(response.status_code, response.text))
+			body = _json_or_text(response)
+			rows = _list_rows(body)
+			for row in rows:
+				entry_id = _find_entry_id(row)
+				if not entry_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": entry_id}):
+					continue
+				detail = row
+				if not isinstance(row.get("lines"), list):  # list rows may be summaries
+					response = self._request("GET", f"/eInvoiceEntry/{entry_id}")
+					if response.status_code != 200:
+						continue
+					detail = _json_or_text(response)
+				if _store_incoming(entry_id, detail):
+					created += 1
+			if _is_last_page(body, page, len(rows)):
+				break
+			page += 1
+
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+		return created
+
+	def parse_incoming_invoice(self, invoice_json):
+		"""A TronStride entry (GET /eInvoiceEntry/{id}): the same flat camelCase
+		fields createFull takes. Seller = the supplier that billed us."""
+		entry = invoice_json.get("data") if isinstance(invoice_json.get("data"), dict) else invoice_json
+		if not entry.get("sellerName") and not entry.get("sellerVatTrn"):
+			return {}
+		if not isinstance(entry.get("lines"), list):
+			return {}
+
+		unece_to_uom = {}
+		for uom, code in self.profile.uom_table.items():
+			unece_to_uom.setdefault(code, uom.title())
+		unece_to_uom[self.profile.uom_piece_code] = "Nos"
+
+		lines = []
+		for line in entry.get("lines") or []:
+			qty = float(line.get("quantity") or 1)
+			amount = line.get("lineNetAmount")
+			if amount not in (None, ""):
+				amount = float(amount)
+				rate = amount / qty if qty else amount
+			else:
+				rate = float(line.get("unitPrice") or 0) / float(line.get("priceBaseQty") or 1)
+				amount = qty * rate
+			unit = line.get("quantityUom")
+			lines.append(
+				{
+					"name": line.get("itemName"),
+					"description": line.get("itemDescription"),
+					"qty": qty,
+					"uom": unece_to_uom.get(unit, unit or "Nos"),
+					"rate": rate,
+					"amount": amount,
+					"vat_rate": float(line.get("taxRatePercent") or 0),
+				}
+			)
+
+		payment = (entry.get("payments") or [{}])[0] or {}
+		exchange_rate = entry.get("exchangeRate")
+		entry_id = _find_entry_id(entry)
+		return {
+			"supplier_name": entry.get("sellerRegisteredName") or entry.get("sellerName"),
+			"vat_number": entry.get("sellerVatTrn"),
+			"posting_date": entry.get("issueDate"),
+			"due_date": entry.get("paymentDueDate"),
+			"currency": entry.get("documentCurrencyCode"),
+			"document_id": entry_id,
+			"conversion_rate": float(exchange_rate) if exchange_rate else None,
+			"payment_means_code": payment.get("paymentMeansCode"),
+			"lines": lines,
+			"bill_no": entry.get("invoiceRef") or entry.get("documentId"),
+			"is_return": str(entry.get("invoiceTypeCode")) in CREDIT_NOTE_TYPES,
+			"return_against_bill_no": entry.get("originalInvoiceReference"),
+		}
+
+
 # ---------------------------------------------------------------- helpers
 DOCUMENT_ID_PLACEHOLDERS = ("", "Not Submitted")
 
@@ -1078,3 +1183,101 @@ def tronstride_webhook_listener():
 	).insert(ignore_permissions=True)
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	return {"received": True}
+
+
+# ---------------------------------------------------------------- incoming
+def _list_rows(body):
+	"""Rows of a Get List of Invoices page, whatever envelope it comes in."""
+	if isinstance(body, list):
+		return [r for r in body if isinstance(r, dict)]
+	if not isinstance(body, dict):
+		return []
+	for key in ("content", "data", "items", "results", "entries", "invoices"):
+		value = body.get(key)
+		if isinstance(value, list):
+			return [r for r in value if isinstance(r, dict)]
+		if isinstance(value, dict):
+			rows = _list_rows(value)
+			if rows:
+				return rows
+	return []
+
+
+def _is_last_page(body, page, row_count):
+	if isinstance(body, dict):
+		if body.get("last") is True:
+			return True
+		total_pages = body.get("totalPages")
+		if isinstance(total_pages, int):
+			return page + 1 >= total_pages
+	return row_count < INBOUND_PAGE_SIZE
+
+
+def _store_incoming(entry_id, body):
+	"""Keep one received supplier document as an E-Invoice Incoming Invoice.
+	Returns True when a new record was created."""
+	if not isinstance(body, dict):
+		return False
+	entry = body.get("data") if isinstance(body.get("data"), dict) else body
+	if str(entry.get("invoiceTypeCode")) in SELF_BILLED_TYPES:
+		return False
+	if frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": entry_id}):
+		return False
+
+	file_doc = frappe.get_doc(
+		{
+			"doctype": "File",
+			"file_name": f"{entry.get('invoiceRef') or entry_id}_tronstride_incoming.json",
+			"is_private": 1,
+			"content": json.dumps(body, indent=2),
+		}
+	).insert(ignore_permissions=True)
+	frappe.get_doc(
+		{
+			"doctype": "E-Invoice Incoming Invoice",
+			"document_id": entry_id,
+			"incoming_invoice_file": file_doc.file_url,
+			"status": "Not Submitted",
+			"submit_response": json.dumps(body)[:100000],
+		}
+	).insert(ignore_permissions=True)
+	return True
+
+
+def _enabled_settings():
+	return [
+		frappe.get_doc("E-Invoice Provider Settings", name)
+		for name in frappe.get_all(
+			"E-Invoice Provider Settings",
+			filters={"provider": ["in", TRONSTRIDE_PROVIDER_NAMES], "enabled": 1},
+			pluck="name",
+		)
+	]
+
+
+@frappe.whitelist(methods=["POST"])
+def pull_incoming_invoices(provider_settings: str | None = None):
+	"""Pull received supplier invoices for one TronStride settings row, or
+	for every enabled one."""
+	frappe.only_for(("System Manager", "Accounts Manager"))
+	rows = (
+		[frappe.get_doc("E-Invoice Provider Settings", provider_settings)]
+		if provider_settings
+		else _enabled_settings()
+	)
+	created = 0
+	for settings in rows:
+		if settings.provider not in TRONSTRIDE_PROVIDER_NAMES:
+			frappe.throw(_("{0} is not a TronStride settings row.").format(settings.name))
+		created += TronstrideAdapter(settings).pull_incoming_invoices()
+	return {"created": created}
+
+
+def scheduled_pull_incoming():
+	"""Hourly: received supplier invoices for every enabled TronStride row.
+	Failures are logged, never raised."""
+	for settings in _enabled_settings():
+		try:
+			TronstrideAdapter(settings).pull_incoming_invoices()
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"TronStride incoming pull failed ({settings.name})")
