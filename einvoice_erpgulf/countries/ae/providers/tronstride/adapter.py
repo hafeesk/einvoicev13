@@ -9,7 +9,9 @@ The Aigentrix company id goes in "Provider Company ID" on the settings row.
     DELETE /external/api/v1/eInvoiceEntry              [ids] (DRAFT / failed only)
     GET    /external/api/v1/print/xml/{id}?fileName=   PDF (Jasper)
     GET    /external/api/v1/print/orgxml/{id}?fileName= raw Peppol XML
-    GET    /external/api/v1/eInvoiceEntry?type=INBOUND  received (supplier) invoices
+    GET    /external/api/v1/eInvoiceEntry?companyId=&type=INBOUND&page=&perPage=
+                                                       received (supplier) invoices, {"content", "totalPages"}
+    GET    /external/api/v1/print/orgxml/{id}?fileName=inbound_receive  the received Peppol UBL
 
 Entry status: DRAFT -> VALID -> SUBMITTED, or VALIDATION_FAILED / REJECTED.
 Everything national (VAT codes, emirates, units) comes from self.profile.
@@ -23,7 +25,7 @@ from decimal import ROUND_HALF_UP, Decimal
 import frappe
 import requests
 from frappe import _
-from frappe.utils import now_datetime, strip_html
+from frappe.utils import add_days, now_datetime, nowdate, strip_html
 
 from einvoice_erpgulf.core.base import BaseAdapter
 
@@ -63,7 +65,12 @@ TWO = Decimal("0.01")
 
 # Get List of Invoices: received supplier documents
 INBOUND_PAGE_SIZE = 100
+INBOUND_DAYS_BACK = 30  # each pull re-reads this window; entries already kept are skipped
 CREDIT_NOTE_TYPES = ("381", "81")
+UBL_NS = {
+	"cac": "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+	"cbc": "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
+}
 SELF_BILLED_TYPES = ("389", "261")  # raised for us by our buyer: receivables
 
 # categories that carry no VAT: line and breakdown tax 0.00, rate 0
@@ -862,54 +869,98 @@ class TronstrideAdapter(BaseAdapter):
 
 
 	# ===================================================== incoming invoices
-	def pull_incoming_invoices(self):
-		"""Get List of Invoices with type=INBOUND: keep every received supplier
-		document as an E-Invoice Incoming Invoice (the "Get FTA Incoming
-		Invoices" import on Purchase Invoice reads these). Entries already
-		kept are skipped. Returns the number of records created."""
+	def pull_incoming_invoices(self, days_back=INBOUND_DAYS_BACK):
+		"""4.2 List E-Invoice Entries with type=INBOUND over the last
+		`days_back` days: keep every received supplier invoice as an E-Invoice
+		Incoming Invoice (the "Get FTA Incoming Invoices" import on Purchase
+		Invoice reads these). Returns the number of records created."""
 		created, page = 0, 0
+		params = {
+			"companyId": self._company_id(),
+			"type": "INBOUND",
+			"startDate": str(add_days(nowdate(), -int(days_back))),
+			"endDate": nowdate(),
+			"perPage": INBOUND_PAGE_SIZE,
+			"sortBy": "createdAt",
+			"orderBy": "desc",
+		}
 		while True:
-			response = self._request(
-				"GET",
-				"/eInvoiceEntry",
-				params={
-					"companyId": self._company_id(),
-					"type": "INBOUND",
-					"page": page,
-					"perPage": INBOUND_PAGE_SIZE,
-				},
-			)
+			params["page"] = page
+			response = self._request("GET", "/eInvoiceEntry", params=params)
 			if response.status_code != 200:
 				frappe.throw(_("Tronstride API Error ({0}): {1}").format(response.status_code, response.text))
 			body = _json_or_text(response)
-			rows = _list_rows(body)
+			rows = body.get("content") if isinstance(body, dict) else body
+			rows = [r for r in rows or [] if isinstance(r, dict)]
 			for row in rows:
-				entry_id = _find_entry_id(row)
-				if not entry_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": entry_id}):
-					continue
-				detail = row
-				if not isinstance(row.get("lines"), list):  # list rows may be summaries
-					response = self._request("GET", f"/eInvoiceEntry/{entry_id}")
-					if response.status_code != 200:
-						continue
-					detail = _json_or_text(response)
-				if _store_incoming(entry_id, detail):
+				if self.store_incoming(row.get("id")):
 					created += 1
-			if _is_last_page(body, page, len(rows)):
+			total_pages = body.get("totalPages") if isinstance(body, dict) else None
+			if not rows or (isinstance(total_pages, int) and page + 1 >= total_pages):
 				break
 			page += 1
 
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return created
 
+	def store_incoming(self, entry_id):
+		"""Fetch one INBOUND entry (4.1) and its received UBL (5.2,
+		fileName=inbound_receive) and keep both as an E-Invoice Incoming
+		Invoice. Returns True when a new record was created."""
+		entry_id = _real_entry_id(entry_id)
+		if not entry_id or frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": entry_id}):
+			return False
+		response = self._request("GET", f"/eInvoiceEntry/{entry_id}")
+		if response.status_code != 200:
+			frappe.log_error(response.text[:2000], f"TronStride incoming entry {entry_id} ({response.status_code})")
+			return False
+		entry = _json_or_text(response)
+		if not isinstance(entry, dict):
+			return False
+		if str(entry.get("invoiceTypeCode")) in SELF_BILLED_TYPES:
+			return False  # raised for us by our buyer: a receivable, not a purchase
+
+		xml = self._request("GET", f"/print/orgxml/{entry_id}", params={"fileName": "inbound_receive"})
+		if xml.status_code != 200:
+			# UBL not stored yet: try again on the next pull
+			return False
+
+		body = {"tronstride_entry_id": entry_id, "entry": entry, "ubl_xml": xml.text}
+		number = entry.get("documentIdEN") or entry_id
+		file_doc = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": f"{number}_tronstride_incoming.json",
+				"is_private": 1,
+				"content": json.dumps(body, indent=2),
+			}
+		).insert(ignore_permissions=True)
+		frappe.get_doc(
+			{
+				"doctype": "E-Invoice Incoming Invoice",
+				"document_id": entry_id,
+				"incoming_invoice_file": file_doc.file_url,
+				"status": "Not Submitted",
+				"submit_response": json.dumps(entry)[:100000],
+			}
+		).insert(ignore_permissions=True)
+		return True
+
 	def parse_incoming_invoice(self, invoice_json):
-		"""A TronStride entry (GET /eInvoiceEntry/{id}): the same flat camelCase
-		fields createFull takes. Seller = the supplier that billed us."""
-		entry = invoice_json.get("data") if isinstance(invoice_json.get("data"), dict) else invoice_json
-		if not entry.get("sellerName") and not entry.get("sellerVatTrn"):
+		"""The file we store is {"tronstride_entry_id", "entry", "ubl_xml"}:
+		lines come from the received Peppol UBL, header gaps from the entry
+		(supplyPartyNameEN, supplyVatIdEN, documentIdEN, issueDateEN...)."""
+		if not isinstance(invoice_json, dict) or not invoice_json.get("ubl_xml"):
 			return {}
-		if not isinstance(entry.get("lines"), list):
-			return {}
+		from lxml import etree
+
+		entry = invoice_json.get("entry") or {}
+		parser = etree.XMLParser(resolve_entities=False, no_network=True)
+		root = etree.fromstring(invoice_json["ubl_xml"].encode("utf-8"), parser)
+
+		def text(node, path):
+			found = node.find(path, UBL_NS)
+			return found.text.strip() if found is not None and found.text else None
 
 		unece_to_uom = {}
 		for uom, code in self.profile.uom_table.items():
@@ -917,46 +968,56 @@ class TronstrideAdapter(BaseAdapter):
 		unece_to_uom[self.profile.uom_piece_code] = "Nos"
 
 		lines = []
-		for line in entry.get("lines") or []:
-			qty = float(line.get("quantity") or 1)
-			amount = line.get("lineNetAmount")
-			if amount not in (None, ""):
-				amount = float(amount)
-				rate = amount / qty if qty else amount
-			else:
-				rate = float(line.get("unitPrice") or 0) / float(line.get("priceBaseQty") or 1)
-				amount = qty * rate
-			unit = line.get("quantityUom")
+		for line in root.findall("cac:InvoiceLine", UBL_NS) + root.findall("cac:CreditNoteLine", UBL_NS):
+			qty_node = line.find("cbc:InvoicedQuantity", UBL_NS)
+			if qty_node is None:
+				qty_node = line.find("cbc:CreditedQuantity", UBL_NS)
+			qty = abs(float(qty_node.text)) if qty_node is not None and qty_node.text else 1.0
+			unit = qty_node.get("unitCode") if qty_node is not None else None
+			amount = abs(float(text(line, "cbc:LineExtensionAmount") or 0))
+			name = text(line, "cac:Item/cbc:Name")
+			vat = text(line, "cac:Item/cac:ClassifiedTaxCategory/cbc:Percent")
 			lines.append(
 				{
-					"name": line.get("itemName"),
-					"description": line.get("itemDescription"),
+					"name": name,
+					"description": text(line, "cac:Item/cbc:Description") or name,
 					"qty": qty,
 					"uom": unece_to_uom.get(unit, unit or "Nos"),
-					"rate": rate,
+					# net of line discounts, so the Purchase Invoice totals match
+					"rate": amount / qty if qty else amount,
 					"amount": amount,
-					"vat_rate": float(line.get("taxRatePercent") or 0),
+					"vat_rate": float(vat) if vat else 0.0,
 				}
 			)
 
-		payment = (entry.get("payments") or [{}])[0] or {}
-		exchange_rate = entry.get("exchangeRate")
-		entry_id = _find_entry_id(entry)
-		return {
-			"supplier_name": entry.get("sellerRegisteredName") or entry.get("sellerName"),
-			"vat_number": entry.get("sellerVatTrn"),
-			"posting_date": entry.get("issueDate"),
-			"due_date": entry.get("paymentDueDate"),
-			"currency": entry.get("documentCurrencyCode"),
-			"document_id": entry_id,
-			"conversion_rate": float(exchange_rate) if exchange_rate else None,
-			"payment_means_code": payment.get("paymentMeansCode"),
-			"lines": lines,
-			"bill_no": entry.get("invoiceRef") or entry.get("documentId"),
-			"is_return": str(entry.get("invoiceTypeCode")) in CREDIT_NOTE_TYPES,
-			"return_against_bill_no": entry.get("originalInvoiceReference"),
-		}
+		party = root.find("cac:AccountingSupplierParty/cac:Party", UBL_NS)
+		supplier_name = vat_number = None
+		if party is not None:
+			supplier_name = text(party, "cac:PartyLegalEntity/cbc:RegistrationName") or text(
+				party, "cac:PartyName/cbc:Name"
+			)
+			vat_number = text(party, "cac:PartyTaxScheme/cbc:CompanyID")
 
+		type_code = text(root, "cbc:InvoiceTypeCode") or text(root, "cbc:CreditNoteTypeCode") or entry.get(
+			"invoiceTypeCode"
+		)
+		rate = entry.get("exchangeRate")
+		return {
+			"supplier_name": supplier_name or entry.get("supplyPartyNameEN"),
+			"vat_number": vat_number or entry.get("supplyVatIdEN"),
+			"posting_date": text(root, "cbc:IssueDate") or _date_part(entry.get("issueDateEN")),
+			"due_date": text(root, "cbc:DueDate")
+			or text(root, "cac:PaymentMeans/cbc:PaymentDueDate")
+			or _date_part(entry.get("paymentDueDate")),
+			"currency": text(root, "cbc:DocumentCurrencyCode") or entry.get("documentCurrencyCode"),
+			"document_id": str(invoice_json.get("tronstride_entry_id") or entry.get("id")),
+			"conversion_rate": float(rate) if rate else None,
+			"payment_means_code": text(root, "cac:PaymentMeans/cbc:PaymentMeansCode"),
+			"lines": lines,
+			"bill_no": text(root, "cbc:ID") or entry.get("documentIdEN"),
+			"is_return": str(type_code) in CREDIT_NOTE_TYPES or root.tag.endswith("CreditNote"),
+			"return_against_bill_no": text(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID"),
+		}
 
 # ---------------------------------------------------------------- helpers
 DOCUMENT_ID_PLACEHOLDERS = ("", "Not Submitted")
@@ -1137,6 +1198,8 @@ def tronstride_webhook_listener():
 		return {"received": True, "test": True}
 
 	entry_id = _find_entry_id(payload)
+	if str(payload.get("type") or "").upper() == "INBOUND":
+		return _receive_inbound(payload, entry_id, raw_body)
 	event = event_type
 	if payload.get("changedField"):
 		event = f"{event_type}: {payload.get('changedField')} {payload.get('previousValue')} -> {payload.get('newValue')}"
@@ -1186,62 +1249,9 @@ def tronstride_webhook_listener():
 
 
 # ---------------------------------------------------------------- incoming
-def _list_rows(body):
-	"""Rows of a Get List of Invoices page, whatever envelope it comes in."""
-	if isinstance(body, list):
-		return [r for r in body if isinstance(r, dict)]
-	if not isinstance(body, dict):
-		return []
-	for key in ("content", "data", "items", "results", "entries", "invoices"):
-		value = body.get(key)
-		if isinstance(value, list):
-			return [r for r in value if isinstance(r, dict)]
-		if isinstance(value, dict):
-			rows = _list_rows(value)
-			if rows:
-				return rows
-	return []
-
-
-def _is_last_page(body, page, row_count):
-	if isinstance(body, dict):
-		if body.get("last") is True:
-			return True
-		total_pages = body.get("totalPages")
-		if isinstance(total_pages, int):
-			return page + 1 >= total_pages
-	return row_count < INBOUND_PAGE_SIZE
-
-
-def _store_incoming(entry_id, body):
-	"""Keep one received supplier document as an E-Invoice Incoming Invoice.
-	Returns True when a new record was created."""
-	if not isinstance(body, dict):
-		return False
-	entry = body.get("data") if isinstance(body.get("data"), dict) else body
-	if str(entry.get("invoiceTypeCode")) in SELF_BILLED_TYPES:
-		return False
-	if frappe.db.exists("E-Invoice Incoming Invoice", {"document_id": entry_id}):
-		return False
-
-	file_doc = frappe.get_doc(
-		{
-			"doctype": "File",
-			"file_name": f"{entry.get('invoiceRef') or entry_id}_tronstride_incoming.json",
-			"is_private": 1,
-			"content": json.dumps(body, indent=2),
-		}
-	).insert(ignore_permissions=True)
-	frappe.get_doc(
-		{
-			"doctype": "E-Invoice Incoming Invoice",
-			"document_id": entry_id,
-			"incoming_invoice_file": file_doc.file_url,
-			"status": "Not Submitted",
-			"submit_response": json.dumps(body)[:100000],
-		}
-	).insert(ignore_permissions=True)
-	return True
+def _date_part(value):
+	"""'2024-01-15T00:00:00' -> '2024-01-15'."""
+	return str(value)[:10] if value else None
 
 
 def _enabled_settings():
@@ -1281,3 +1291,27 @@ def scheduled_pull_incoming():
 			TronstrideAdapter(settings).pull_incoming_invoices()
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), f"TronStride incoming pull failed ({settings.name})")
+
+
+def _receive_inbound(payload, entry_id, raw_body):
+	"""invoice.received (9.11): a supplier invoice reached us - keep it as an
+	E-Invoice Incoming Invoice. Failures are logged; the hourly pull retries."""
+	created = False
+	rows = _enabled_settings()
+	company_id = str(payload.get("companyId") or "")
+	rows = [r for r in rows if str(r.get("provider_company_id") or "").strip() == company_id] or rows
+	if entry_id and rows:
+		try:
+			created = TronstrideAdapter(rows[0]).store_incoming(entry_id)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "TronStride Inbound Webhook Error")
+	frappe.get_doc(
+		{
+			"doctype": "E-Invoice Webhook Log",
+			"webhook_response": raw_body[:100000],
+			"document_id": entry_id,
+			"event_type": str(payload.get("eventType") or "")[:140] or None,
+		}
+	).insert(ignore_permissions=True)
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
+	return {"received": True, "imported": bool(created)}
