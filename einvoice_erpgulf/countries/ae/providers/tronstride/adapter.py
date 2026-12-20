@@ -21,8 +21,9 @@ The Aigentrix company id goes in "Provider Company ID" on the settings row.
     DELETE /external/api/v1/webhookSubscriptions/{id}
 
 Environment (SANDBOX / LIVE) for Peppol lookup and webhooks: "Scope" on the
-settings row if it says SANDBOX or LIVE, else SANDBOX when the base URL
-mentions sandbox / uat / test / localhost, else LIVE.
+settings row if it says SANDBOX or LIVE, else the row's Environment
+(Production -> LIVE, Sandbox / Pre-Production -> SANDBOX), else SANDBOX when
+the base URL mentions sandbox / uat / test / localhost, else LIVE.
 
 Entry status: DRAFT -> VALID -> SUBMITTED, or VALIDATION_FAILED / REJECTED.
 Everything national (VAT codes, emirates, units) comes from self.profile.
@@ -238,6 +239,11 @@ class TronstrideAdapter(BaseAdapter):
 		scope = (self.settings.get("scope") or "").strip().upper()
 		if scope in ("SANDBOX", "LIVE"):
 			return scope
+		env = (self.settings.get("custom_environment") or "").strip().lower()
+		if env == "production":
+			return "LIVE"
+		if env in ("sandbox", "pre-production"):
+			return "SANDBOX"
 		url = self.get_base_url().lower()
 		return "SANDBOX" if any(k in url for k in ("sandbox", "uat", "test", "localhost")) else "LIVE"
 
