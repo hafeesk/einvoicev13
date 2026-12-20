@@ -13,6 +13,17 @@ The Aigentrix company id goes in "Provider Company ID" on the settings row.
                                                        received (supplier) invoices, {"content", "totalPages"}
     GET    /external/api/v1/print/orgxml/{id}?fileName=inbound_receive  the received Peppol UBL
 
+    GET    /external/api/v1/eInvoiceEntry/{id}/statusTimeline?type=OUTBOUND|INBOUND
+    GET    /external/api/v1/eInvoiceEntry/peppol/lookup/participants/{scheme:value}
+    GET    /external/api/v1/companies/{companyId}
+    POST   /external/api/v1/webhookSubscriptions          (+ /{id}/verify, /{id}/test)
+    GET    /external/api/v1/webhookSubscriptions?companyId=
+    DELETE /external/api/v1/webhookSubscriptions/{id}
+
+Environment (SANDBOX / LIVE) for Peppol lookup and webhooks: "Scope" on the
+settings row if it says SANDBOX or LIVE, else SANDBOX when the base URL
+mentions sandbox / uat / test / localhost, else LIVE.
+
 Entry status: DRAFT -> VALID -> SUBMITTED, or VALIDATION_FAILED / REJECTED.
 Everything national (VAT codes, emirates, units) comes from self.profile.
 """
@@ -58,6 +69,54 @@ STATUS_TO_REPORTING = {
 	"ERROR": "failed",
 	"TRANSMISSION_FAILED": "failed",
 }
+# shown on the invoice (custom_einvoice_validation_status / buyer / fta)
+VALIDATION_LABELS = {
+	"DRAFT": "Draft",
+	"SUBMITTED": "Processing",
+	"PROCESSING": "Processing",
+	"VALID": "Passed",
+	"VALIDATION_PASSED": "Passed",
+	"SENDING": "Passed",
+	"DELIVERED": "Passed",
+	"ACKNOWLEDGED": "Passed",
+	"CREDIT_NOTE_ISSUED": "Passed",
+	"TRANSMISSION_FAILED": "Passed",
+	"REJECTED": "Passed",  # the buyer rejected it: validation had passed
+	"VALIDATION_FAILED": "Failed",
+}
+BUYER_LABELS = {
+	"SENDING": "Sending",
+	"DELIVERED": "Delivered",
+	"ACKNOWLEDGED": "Accepted",
+	"CREDIT_NOTE_ISSUED": "Accepted",
+	"REJECTED": "Rejected",
+	"TRANSMISSION_FAILED": "Unable to deliver",
+	"ERROR": "Error",
+}
+FTA_LABELS = {
+	"NOT_INITIATED": "Not started",
+	"REPORTING_CONFIRMED": "Reported",
+	"ACKNOWLEDGED": "Accepted",
+	"WITHDRAWN": "Withdrawn",
+	"REJECTED": "Rejected",
+	"TDD_VALIDATION_FAILED": "Rejected",
+	"TDD_TRANSMISSION_FAILED": "Failed",
+}
+# outbound entries that need someone (hourly sweep)
+ATTENTION_STATUSES = ("VALIDATION_FAILED", "REJECTED", "TRANSMISSION_FAILED", "ERROR")
+ATTENTION_DAYS_BACK = 30
+STUCK_PROCESSING_HOURS = 4
+DEADLINE_DAYS = 14
+DEADLINE_WARN_DAYS = 11
+INVOICE_TYPE_LABELS = {
+	"380": "Tax Invoice",
+	"381": "Credit Note",
+	"480": "Out-of-scope Invoice",
+	"81": "Out-of-scope Credit Note",
+	"389": "Self-billed Invoice",
+	"261": "Self-billed Credit Note",
+}
+
 # statuses that may be overwritten by createFull / submitted again (§4.7)
 EDITABLE = ("DRAFT", "VALIDATION_FAILED", "REJECTED", "TRANSMISSION_FAILED")
 
@@ -166,6 +225,58 @@ class TronstrideAdapter(BaseAdapter):
 			settings.db_set("last_test_on", now_datetime())
 			return {"status": "error", "message": str(e)}
 
+	def get_participant_details(self):
+		"""GET /companies/{companyId}: the Aigentrix company this API key sends for."""
+		response = self._request("GET", f"/companies/{self._company_id()}")
+		body = _json_or_text(response)
+		self.settings.db_set("last_participant_response", json.dumps(body, indent=2, default=str)[:100000])
+		if response.status_code != 200:
+			return {"status": "error", "message": f"{response.status_code}: {response.text}"}
+		return {"status": "success", "response": body}
+
+	def environment(self):
+		scope = (self.settings.get("scope") or "").strip().upper()
+		if scope in ("SANDBOX", "LIVE"):
+			return scope
+		url = self.get_base_url().lower()
+		return "SANDBOX" if any(k in url for k in ("sandbox", "uat", "test", "localhost")) else "LIVE"
+
+	def lookup_peppol_id(self, peppol_id):
+		"""8.5 Lookup Participant: is this scheme:value registered on Peppol?"""
+		from urllib.parse import quote
+
+		peppol_id = (peppol_id or "").strip()
+		if ":" not in peppol_id:
+			peppol_id = self._participant(peppol_id) or peppol_id
+		response = self._request(
+			"GET",
+			f"/eInvoiceEntry/peppol/lookup/participants/{quote(peppol_id, safe='')}",
+			params={"environment": self.environment(), "smlEnvironment": "AUTO"},
+		)
+		body = _json_or_text(response)
+		if response.status_code != 200:
+			frappe.throw(_("Tronstride API Error ({0}): {1}").format(response.status_code, response.text))
+		result = ((body.get("results") or [{}])[0] or {}) if isinstance(body, dict) else {}
+		card = result.get("businessCard") or {}
+		return {
+			"participant_id": result.get("participantId") or peppol_id,
+			"registered": bool(result.get("registered")),
+			"names": card.get("names") or [],
+			"document_types": result.get("documentTypes") or [],
+			"error": result.get("smpError"),
+			"response": body,
+		}
+
+	def get_status_timeline(self, doc, direction="OUTBOUND"):
+		"""4.3 Status Timeline: every status change of this entry."""
+		entry_id = self._document_id(doc)
+		response = self._request("GET", f"/eInvoiceEntry/{entry_id}/statusTimeline", params={"type": direction})
+		if response.status_code != 200:
+			frappe.throw(_("Tronstride API Error ({0}): {1}").format(response.status_code, response.text))
+		body = _json_or_text(response)
+		timeline = body.get("statusTimeline") if isinstance(body, dict) else None
+		return (timeline or {}).get("timeline") or []
+
 	# ============================================================== submit
 	def submit_invoice(self, doctype, doc, json_data=None):
 		"""createFull stores the entry as DRAFT (§4.1); PUT status SUBMITTED
@@ -225,6 +336,62 @@ class TronstrideAdapter(BaseAdapter):
 					"rejected entries can be sent again; correct a submitted invoice with a Credit Note."
 				).format(doc.name, entry_id, status)
 			)
+
+	def format_submit_message(self, doctype, doc, status_code, response_data):
+		"""Plain-language result for the user instead of the raw JSON."""
+		from frappe.utils import escape_html
+
+		from einvoice_erpgulf.core.response_message import rows
+
+		body = response_data if isinstance(response_data, dict) else {}
+		type_label = INVOICE_TYPE_LABELS.get(self._invoice_type_code(doctype, doc), _("Invoice"))
+		entry_id = body.get("entryId")
+
+		if self.parse_submit_response(status_code, response_data)["success"]:
+			summary = rows(
+				[
+					(_("Invoice"), body.get("documentId") or doc.name),
+					(_("Type"), type_label),
+					(
+						_("Customer") if doctype == "Sales Invoice" else _("Supplier"),
+						doc.get("customer_name") or doc.get("supplier_name"),
+					),
+					(_("Lines"), body.get("linesCreated")),
+					(_("TronStride Entry"), entry_id),
+				]
+			)
+			return {
+				"title": _("Sent to TronStride"),
+				"indicator": "blue",
+				"message": (
+					f"<p>{escape_html(_('TronStride has received this {0} and is now validating it, delivering it over Peppol and reporting it to the FTA.').format(type_label.lower()))}</p>"
+					+ summary
+					+ f"<p style='color:var(--text-muted);'>{escape_html(_('The Reporting Status updates automatically within about 5 minutes. Use Get Document Status to check now.'))}</p>"
+				),
+			}
+
+		if status_code == 401:
+			problems = [_("TronStride refused the API key. Check API Key and Provider Company ID on E-Invoice Provider Settings.")]
+		else:
+			problems = _error_lines(body.get("submit") if isinstance(body.get("submit"), dict) else body)
+			if entry_id and not problems:
+				problems = self._validation_errors(entry_id)
+			problems = problems or [str(response_data or _("No details returned"))]
+		items = "".join(f"<li>{escape_html(p)}</li>" for p in problems)
+		return {
+			"title": _("TronStride Did Not Accept {0}").format(doc.name),
+			"indicator": "red",
+			"message": (
+				f"<p>{escape_html(_('Fix the following and send the {0} again:').format(type_label.lower()))}</p>"
+				f"<ul style='padding-left:18px;'>{items}</ul>"
+				+ rows([(_("HTTP Status"), status_code), (_("TronStride Entry"), entry_id)])
+			),
+		}
+
+	def _validation_errors(self, entry_id):
+		response = self._request("GET", f"/eInvoiceEntry/{entry_id}/validationErrors")
+		body = _json_or_text(response) if response.status_code == 200 else {}
+		return [str(e) for e in (body.get("errors") or [])] if isinstance(body, dict) else []
 
 	def parse_submit_response(self, status_code, response_data):
 		body = response_data if isinstance(response_data, dict) else {}
@@ -815,10 +982,14 @@ class TronstrideAdapter(BaseAdapter):
 		if reporting_status:
 			result["reporting_status"] = reporting_status
 		# failed validation: bring the schematron errors back with the status
+		errors = []
 		if reporting_status == "rejected":
-			errors = self._request("GET", f"/eInvoiceEntry/{entry_id}/validationErrors")
-			if errors.status_code == 200:
-				result["validation_errors"] = _json_or_text(errors)
+			response = self._request("GET", f"/eInvoiceEntry/{entry_id}/validationErrors")
+			if response.status_code == 200:
+				result["validation_errors"] = _json_or_text(response)
+				if isinstance(result["validation_errors"], dict):
+					errors = [str(e) for e in result["validation_errors"].get("errors") or []]
+		_write_checks(doctype, doc.name, body, errors)
 		return result
 
 	def get_status_from_document_status(self, body):
@@ -847,20 +1018,87 @@ class TronstrideAdapter(BaseAdapter):
 		return self._download(doc, "xml").content
 
 	# ============================================================ webhooks
-	def _webhook_portal_message(self):
-		return _(
-			"TronStride webhooks are set up in the TronStride portal. Use this row's Webhook URL "
-			"as the endpoint there."
-		)
-
 	def register_webhook(self):
-		frappe.throw(self._webhook_portal_message())
+		"""9.2 Create Subscription for every event, keep its one-time secret
+		and id on this row, then 9.3 Verify (our listener answers the
+		challenge) so it turns ACTIVE."""
+		settings = self.settings
+		listener = self.get_webhook_listener_url()
+		for old in self._subscriptions():
+			if old.get("url") == listener and old.get("environment") == self.environment():
+				self._request("DELETE", f"/webhookSubscriptions/{old.get('id')}")
+		response = self._request(
+			"POST",
+			"/webhookSubscriptions",
+			json={
+				"companyId": self._company_id(),
+				"environment": self.environment(),
+				"url": listener,
+				"eventTypes": ["*"],
+				"description": f"ERPNext {frappe.local.site}",
+			},
+			headers={"Content-Type": "application/json"},
+		)
+		body = _json_or_text(response)
+		if response.status_code not in (200, 201) or not isinstance(body, dict) or body.get("success") is False:
+			frappe.throw(_("TronStride webhook subscription failed ({0}): {1}").format(response.status_code, response.text))
+		subscription = body.get("subscription") or {}
+		settings.webhook_url = listener
+		settings.webhook_uuid = str(subscription.get("id") or "")
+		if body.get("secret"):
+			settings.webhook_secret = body["secret"]
+		settings.save(ignore_permissions=True)
+		# the verify call reaches our listener in another request: it must see the secret
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+		verify = self._request("POST", f"/webhookSubscriptions/{settings.webhook_uuid}/verify")
+		body["verify"] = _json_or_text(verify)
+		body.pop("secret", None)  # stored above; never echoed into a log field
+		return body
+
+	def _subscriptions(self):
+		response = self._request("GET", "/webhookSubscriptions", params={"companyId": self._company_id()})
+		body = _json_or_text(response) if response.status_code == 200 else []
+		if isinstance(body, dict):
+			body = body.get("subscriptions") or body.get("content") or body.get("data") or []
+		return [r for r in body or [] if isinstance(r, dict)]
 
 	def get_subscription(self):
-		frappe.throw(self._webhook_portal_message())
+		"""9.5 List Subscriptions for this company (SANDBOX and LIVE)."""
+		return {"subscriptions": self._subscriptions(), "this_row": self.settings.get("webhook_uuid")}
+
+	def delete_webhook(self, uuid=None):
+		"""9.6 Delete Subscription: this row's own, or the given id."""
+		subscription_id = uuid or self.settings.get("webhook_uuid")
+		if not subscription_id:
+			frappe.throw(_("No TronStride webhook subscription on {0}.").format(self.settings.name))
+		response = self._request("DELETE", f"/webhookSubscriptions/{subscription_id}")
+		if response.status_code not in (200, 204):
+			frappe.throw(_("Tronstride API Error ({0}): {1}").format(response.status_code, response.text))
+		if str(subscription_id) == str(self.settings.get("webhook_uuid") or ""):
+			self.settings.db_set("webhook_uuid", None)
+		return {"deleted": subscription_id}
+
+	def send_test_webhook(self):
+		"""9.4 Send Test Event to this row's (ACTIVE) subscription."""
+		if not self.settings.get("webhook_uuid"):
+			frappe.throw(_("Register the TronStride webhook first."))
+		response = self._request("POST", f"/webhookSubscriptions/{self.settings.webhook_uuid}/test")
+		return {"http_status": response.status_code, "response": _json_or_text(response)}
 
 	def get_webhook_deliveries(self):
-		frappe.throw(self._webhook_portal_message())
+		"""TronStride has no delivery-log endpoint; what arrived is in E-Invoice
+		Webhook Log. Called every minute for rows with a subscription, so it
+		must not raise or call the API."""
+		return {
+			"message": _("TronStride keeps no delivery log in its API; see E-Invoice Webhook Log."),
+			"deliveries": frappe.get_all(
+				"E-Invoice Webhook Log",
+				fields=["name", "creation", "event_type", "document_id", "invoice_number"],
+				order_by="creation desc",
+				limit=20,
+			),
+		}
 
 	def get_webhook_listener_url(self):
 		return frappe.utils.get_url(
@@ -1231,6 +1469,14 @@ def tronstride_webhook_listener():
 				reporting_status = result.get("reporting_status")
 				if reporting_status:
 					frappe.db.set_value(doctype, name, "custom_reporting_status", reporting_status)
+				if payload.get("rejectionReason"):
+					_append_error(doctype, name, payload["rejectionReason"])
+				if event_type == "invoice.document_ready" or (
+					reporting_status == "reported" and payload.get("documents")
+				):
+					from einvoice_erpgulf.core.status_sync import attach_missing_documents
+
+					attach_missing_documents(doctype, name)
 			except Exception:
 				frappe.log_error(frappe.get_traceback(), "TronStride Webhook Status Error")
 
@@ -1315,3 +1561,243 @@ def _receive_inbound(payload, entry_id, raw_body):
 	).insert(ignore_permissions=True)
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	return {"received": True, "imported": bool(created)}
+
+
+# ---------------------------------------------------------------- checks
+def _error_lines(body):
+	"""createFull / PUT error body -> ["[ibr-167-ae] Line 1: ..."]."""
+	if not isinstance(body, dict):
+		return [str(body)] if body else []
+	out = []
+	for key in ("error", "errorKey", "message"):
+		value = body.get(key)
+		if isinstance(value, str) and value.strip():
+			out.append(value.strip())
+		elif isinstance(value, list):
+			out += [str(v) for v in value if v]
+	out += [str(e) for e in body.get("errors") or [] if e]
+	return list(dict.fromkeys(out))
+
+
+def _write_checks(doctype, invoice_name, entry, errors=None):
+	"""Validation, buyer delivery and FTA status plus the failure reason onto
+	the ERP invoice (same fields Amaudit fills)."""
+	if not isinstance(entry, dict) or not invoice_name:
+		return
+	if not frappe.get_meta(doctype).has_field("custom_einvoice_validation_status"):
+		return
+	status = str(entry.get("status") or "").upper()
+	tax_status = str(entry.get("taxStatus") or "").upper()
+	reasons = [_("Validation: {0}").format(e) for e in errors or []]
+	for key in ("rejectionReason", "errorMessage", "failureReason"):
+		if entry.get(key):
+			reasons.append(str(entry[key]))
+	values = {
+		"custom_einvoice_validation_status": VALIDATION_LABELS.get(status),
+		"custom_einvoice_buyer_status": BUYER_LABELS.get(status),
+		"custom_einvoice_fta_status": FTA_LABELS.get(tax_status, tax_status.title() or None),
+		"custom_einvoice_error_message": "\n".join(reasons) or None,
+	}
+	frappe.db.set_value(doctype, invoice_name, values, update_modified=False)
+
+
+def _append_error(doctype, invoice_name, reason):
+	if not frappe.get_meta(doctype).has_field("custom_einvoice_error_message"):
+		return
+	current = frappe.db.get_value(doctype, invoice_name, "custom_einvoice_error_message") or ""
+	if reason not in current:
+		frappe.db.set_value(
+			doctype,
+			invoice_name,
+			"custom_einvoice_error_message",
+			"\n".join(x for x in (current, str(reason)) if x),
+			update_modified=False,
+		)
+
+
+# ---------------------------------------------------------------- buttons / API
+def _settings_for(company=None, provider_settings=None):
+	if provider_settings:
+		settings = frappe.get_doc("E-Invoice Provider Settings", provider_settings)
+	else:
+		rows = [r for r in _enabled_settings() if not company or r.company == company] or _enabled_settings()
+		if not rows:
+			frappe.throw(_("No enabled TronStride E-Invoice Provider Settings."))
+		settings = rows[0]
+	if settings.provider not in TRONSTRIDE_PROVIDER_NAMES:
+		frappe.throw(_("{0} is not a TronStride settings row.").format(settings.name))
+	return settings
+
+
+@frappe.whitelist()
+def lookup_peppol_participant(peppol_id: str, company: str | None = None, provider_settings: str | None = None):
+	"""Is a customer's / supplier's Peppol ID (or TRN) registered?"""
+	frappe.only_for(("System Manager", "Accounts Manager", "Accounts User"))
+	return TronstrideAdapter(_settings_for(company, provider_settings)).lookup_peppol_id(peppol_id)
+
+
+@frappe.whitelist()
+def get_status_timeline(doctype: str, name: str):
+	"""Every status change TronStride recorded for this invoice."""
+	if doctype not in ("Sales Invoice", "Purchase Invoice"):
+		frappe.throw(_("Sales Invoice or Purchase Invoice only."))
+	doc = frappe.get_doc(doctype, name)
+	doc.check_permission("read")
+	return TronstrideAdapter(_settings_for(doc.company)).get_status_timeline(doc)
+
+
+@frappe.whitelist(methods=["POST"])
+def send_test_webhook(company: str | None = None, provider_settings: str | None = None):
+	frappe.only_for(("System Manager", "Accounts Manager"))
+	return TronstrideAdapter(_settings_for(company, provider_settings)).send_test_webhook()
+
+
+# ---------------------------------------------------------------- attention / alerts
+def scheduled_attention_and_alerts():
+	"""Hourly: bring failed / rejected entries into the ERP in a few list
+	calls and alert Accounts / System Managers about invoices that need
+	someone. Failures are logged, never raised."""
+	for settings in _enabled_settings():
+		try:
+			_sync_needing_attention(TronstrideAdapter(settings))
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"TronStride attention sync failed ({settings.name})")
+	try:
+		_raise_alerts()
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "TronStride alerts failed")
+
+
+def _sync_needing_attention(adapter):
+	for status in ATTENTION_STATUSES:
+		page = 0
+		while True:
+			response = adapter._request(
+				"GET",
+				"/eInvoiceEntry",
+				params={
+					"companyId": adapter._company_id(),
+					"type": "OUTBOUND",
+					"status": status,
+					"startDate": str(add_days(nowdate(), -ATTENTION_DAYS_BACK)),
+					"endDate": nowdate(),
+					"page": page,
+					"perPage": INBOUND_PAGE_SIZE,
+				},
+			)
+			if response.status_code != 200:
+				break
+			body = _json_or_text(response)
+			rows = body.get("content") if isinstance(body, dict) else body
+			rows = [r for r in rows or [] if isinstance(r, dict)]
+			for row in rows:
+				entry_id = str(row.get("id") or "")
+				reporting = adapter.get_status_from_document_status(row) or "rejected"
+				for doctype in ("Sales Invoice", "Purchase Invoice"):
+					name = entry_id and frappe.db.get_value(doctype, {"custom_document_id": entry_id}, "name")
+					if not name:
+						continue
+					frappe.db.set_value(doctype, name, "custom_reporting_status", reporting, update_modified=False)
+					errors = adapter._validation_errors(entry_id) if status == "VALIDATION_FAILED" else []
+					_write_checks(doctype, name, row, errors)
+			total_pages = body.get("totalPages") if isinstance(body, dict) else None
+			if not rows or not isinstance(total_pages, int) or page + 1 >= total_pages:
+				break
+			page += 1
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+
+@frappe.whitelist()
+def get_documents_needing_attention():
+	"""ERP invoices sent through TronStride that need someone."""
+	frappe.only_for(("System Manager", "Accounts Manager", "Accounts User"))
+	return _needing_attention_rows()
+
+
+def _needing_attention_rows():
+	"""Rejected / failed, buyer unable to deliver, stuck in processing, or
+	near the 14-day reporting deadline - for companies that use TronStride."""
+	companies = list({s.company for s in _enabled_settings() if s.get("company")})
+	if not companies:
+		return []
+	out = []
+	now = now_datetime()
+	for doctype in ("Sales Invoice", "Purchase Invoice"):
+		has_buyer = frappe.get_meta(doctype).has_field("custom_einvoice_buyer_status")
+		fields = ["name", "posting_date", "creation", "custom_reporting_status"]
+		if has_buyer:
+			fields.append("custom_einvoice_buyer_status")
+		rows = frappe.get_all(
+			doctype,
+			filters={
+				"docstatus": 1,
+				"company": ["in", companies],
+				"custom_document_id": ["not in", ["", "Not Submitted"]],
+			},
+			or_filters=[
+				[doctype, "custom_reporting_status", "in", ["rejected", "failed", "pending"]],
+				[doctype, "custom_reporting_status", "is", "not set"],
+			],
+			fields=fields,
+			limit_page_length=500,
+		)
+		for r in rows:
+			status = (r.custom_reporting_status or "").lower()
+			age_days = frappe.utils.date_diff(nowdate(), r.posting_date)
+			reason = None
+			if status in ("rejected", "failed"):
+				reason = _("TronStride status: {0}").format(status)
+			elif has_buyer and r.get("custom_einvoice_buyer_status") == "Unable to deliver":
+				reason = _("Buyer's access point: unable to deliver")
+			elif age_days >= DEADLINE_WARN_DAYS:
+				reason = _("Not reported after {0} days - the deadline is {1} days").format(age_days, DEADLINE_DAYS)
+			elif (now - r.creation).total_seconds() > STUCK_PROCESSING_HOURS * 3600:
+				reason = _("Still processing after {0} hours").format(STUCK_PROCESSING_HOURS)
+			if reason:
+				out.append({"doctype": doctype, "name": r.name, "posting_date": r.posting_date, "reason": reason})
+	return out
+
+
+def _alert_users():
+	return frappe.get_all(
+		"Has Role",
+		filters={
+			"role": ["in", ["Accounts Manager", "System Manager"]],
+			"parenttype": "User",
+			"parent": ["not in", ["Administrator", "Guest"]],
+		},
+		pluck="parent",
+		distinct=True,
+	)
+
+
+def _alert(subject, message, document=None):
+	"""Error Log entry plus an in-app notification, once a day per invoice."""
+	key = f"tronstride_alert:{subject}:{document and document[1]}:{nowdate()}"
+	if frappe.cache().get_value(key):
+		return
+	frappe.cache().set_value(key, 1, expires_in_sec=26 * 3600)
+	frappe.log_error(message, f"TronStride: {subject}"[:140])
+	for user in _alert_users():
+		if not frappe.db.get_value("User", user, "enabled"):
+			continue
+		log = {
+			"doctype": "Notification Log",
+			"for_user": user,
+			"type": "Alert",
+			"subject": f"TronStride: {subject}",
+			"email_content": message,
+		}
+		if document:
+			log["document_type"], log["document_name"] = document
+		frappe.get_doc(log).insert(ignore_permissions=True)
+
+
+def _raise_alerts():
+	for row in _needing_attention_rows():
+		_alert(
+			row["reason"],
+			_("{0} {1}: {2}").format(row["doctype"], row["name"], row["reason"]),
+			(row["doctype"], row["name"]),
+		)
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
